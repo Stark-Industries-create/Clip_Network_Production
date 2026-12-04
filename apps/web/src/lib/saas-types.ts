@@ -1,0 +1,299 @@
+import { looksTechnical } from '@/lib/humanize';
+export const API_BASE =
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4100';
+
+export interface SaasUser {
+  id: string;
+  email: string;
+  name: string;
+  systemRole: 'USER' | 'SUPER_ADMIN';
+  status?: string;
+  emailVerified: boolean;
+  onboardingCompleted: boolean;
+  onboardingStep: number;
+}
+
+export interface SaasWorkspace {
+  id: string;
+  name: string;
+  /** Set while the workspace is waiting to be deleted for good. */
+  deletionScheduledAt?: string | null;
+  slug: string;
+  planTier: 'FREE' | 'STARTER' | 'PRO' | 'ENTERPRISE';
+  subscriptionStatus: string;
+  billingProviderMode: string;
+  /** Set once the workspace has started paying through Paddle; enables the billing portal. */
+  billingCustomerId?: string | null;
+  billingSubscriptionId?: string | null;
+  monthlyClipLimit: number;
+  clipsUsedThisPeriod: number;
+  primaryPlatform: string;
+}
+
+export interface PlanDef {
+  id: 'FREE' | 'STARTER' | 'PRO' | 'ENTERPRISE';
+  name: string;
+  tagline: string;
+  priceMonthlyUsd: number;
+  monthlyClipLimit: number;
+  maxCreators: number;
+  maxSocialAccounts: number;
+  apiKeysAllowed: number;
+  features: string[];
+  highlighted?: boolean;
+}
+
+export interface Creator {
+  autoMonitorEnabled: boolean;
+  /** False for a creator added from one pasted replay: the channel is not watched for new broadcasts. */
+  watchNewRecordings?: boolean;
+  id: string;
+  handle: string;
+  displayName: string;
+  platform: string;
+  channelUrl: string;
+  /** Channel profile photo read from the platform. */
+  avatarUrl?: string | null;
+  tags: string[];
+  requiredTopics: string[];
+  bannedKeywords: string[];
+  disallowLogos: boolean;
+  defaultLayout: string;
+  defaultCaptionStyle: string;
+  enableSfx: boolean;
+  spokenLanguage?: string;
+  /** Why the last channel check failed, when it did. */
+  sourceAccessError?: string | null;
+  lastPolledAt?: string | null;
+}
+
+export interface SocialAccount {
+  id: string;
+  platform: string;
+  accountName: string;
+  accountHandle: string;
+  autoPublishApproved: boolean;
+  integrationMode: string;
+  hasEncryptedToken?: boolean;
+  /** Profile photo from the platform, set when the account is connected. */
+  avatarUrl?: string | null;
+  /** public, unlisted or private (YouTube). */
+  visibility?: string;
+  /** CONNECTED, or NEEDS_RECONNECT when the platform stopped accepting the sign-in. */
+  status?: string;
+  /** Preferred account for its platform in the workspace. */
+  isDefault?: boolean;
+  lastPublishedAt?: string | null;
+  lastCheckedAt?: string | null;
+}
+
+export interface RouteRule {
+  id: string;
+  creatorId: string;
+  socialAccountId: string;
+  minComplianceScore: number;
+  captionTemplate: string;
+  hashtags: string[];
+  enabled: boolean;
+  creator?: Creator;
+  socialAccount?: SocialAccount;
+}
+
+export interface ClipJob {
+  id: string;
+  title: string;
+  sourceUrl: string;
+  durationSec: number;
+  layout: string;
+  /** Shape of the current version's video (VERTICAL_9_16, PORTRAIT_4_5, SQUARE_1_1, LANDSCAPE_16_9). */
+  outputFormat?: string;
+  /** What is said in the clip. */
+  transcript?: string;
+  captionStyle: string;
+  /** Editing style the current version was made with; "plain" or null means the caption style only. */
+  editingStyleId?: string | null;
+  editingStyle?: { id: string; name: string } | null;
+  enableSfx: boolean;
+  executionStatus: string;
+  executionLogs: string[];
+  durationMs: number;
+  compliancePassed: boolean;
+  complianceScore: number;
+  approvalStatus: string;
+  /** Why the clip was flagged for a person to check, when it was. */
+  qualityIssue?: string | null;
+  /** Combined brand check across the clip's campaigns (PASSED, NEEDS_REVIEW, FAILED); null until checked. */
+  campaignStatus?: string | null;
+  complianceReport: {
+    matchedTopics: string[];
+    disqualifiersTriggered: string[];
+    reasons: string[];
+  };
+  creator?: Creator;
+  /** The recording the clip was cut from, with its platform thumbnail. */
+  sourceVideo?: { id: string; title: string; videoUrl: string; thumbnailUrl: string | null } | null;
+  /** Version shown and posted; edits add versions. */
+  currentVersion?: number;
+  startSec?: number;
+  endSec?: number;
+  /** Where the clip's source starts in the recording; a trim cannot start earlier. */
+  sourceOffsetSec?: number;
+  /** Short-lived link to a still frame of the rendered clip. */
+  thumbnailUrl?: string | null;
+  /** Set when the clip was put away in the archive. */
+  archivedAt?: string | null;
+  /** Crop box ({x,y,width,height} fractions of the source picture) as JSON, or null. */
+  cropJson?: string | null;
+  /** Destinations this clip posts to (one per routed account). */
+  publishPosts?: { id: string; platform: string; status: string }[];
+  /** Score (0-100) and kind of moment, for automatic clips. */
+  highlight?: {
+    totalScore: number; category: string; rankedBy?: string; reason?: string | null;
+    /** Per quality, 0-100 (hook, entertainment, information, emotion, context, audience, topic, campaign, duration). */
+    scores?: Record<string, number>;
+    /** Why each headline grade is what it is: hook, flow, value, trend (the model's words) and flowCheck (computed). */
+    reasons?: Record<string, string>;
+  } | null;
+}
+
+export interface PublishPost {
+  id: string;
+  platform: string;
+  captionText: string;
+  status: string;
+  executionMode: string;
+  externalPostId?: string | null;
+  errorMessage?: string | null;
+  /** When the post is set to go out, if a person picked a time. */
+  scheduledFor?: string | null;
+  publishedAt?: string | null;
+  clipJob?: { title: string; executionStatus?: string; approvalStatus?: string; updatedAt?: string; creator?: { displayName: string } };
+  socialAccount?: { accountHandle: string; accountName: string; autoPublishApproved?: boolean };
+}
+
+export interface ApiKeyItem {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  lastUsedAt?: string | null;
+  revokedAt?: string | null;
+  createdAt: string;
+}
+
+export interface InvoiceItem {
+  id: string;
+  externalEventId: string;
+  planTier: string;
+  amountCents: number;
+  currency: string;
+  status: string;
+  providerMode: string;
+  createdAt: string;
+}
+
+export interface SupportTicketItem {
+  id: string;
+  subject: string;
+  message: string;
+  priority: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface ChannelScanResult {
+  creatorsScanned: number;
+  detectedVideos: unknown[];
+  unavailableChannels: string[];
+  unsupportedChannels: number;
+}
+
+export function describeChannelScan(scan: ChannelScanResult) {
+  const count = scan.detectedVideos.length;
+  const messages: string[] = [];
+  if (scan.creatorsScanned) messages.push(count ? `New uploads found: ${count}.` : 'No new YouTube uploads found.');
+  if (scan.unavailableChannels.length) messages.push(`Could not read YouTube uploads for ${scan.unavailableChannels.join(', ')}. Check the channel link and try again.`);
+  if (scan.unsupportedChannels) messages.push('Checking looks for new YouTube uploads. Twitch and Kick channels are checked automatically.');
+  return messages.join(' ') || 'Add a YouTube channel to check it for new uploads.';
+}
+
+/**
+ * What `useAuth().token` holds while signed in. The session itself is an httpOnly cookie the page
+ * cannot read; this marker only says "signed in" to code that checks `token` before calling the API.
+ */
+export const COOKIE_SESSION = 'cookie-session';
+
+export async function apiRequest<T = unknown>(
+  path: string,
+  options: {
+    method?: string;
+    token?: string | null;
+    body?: unknown;
+    extraHeaders?: Record<string, string>;
+  } = {},
+): Promise<{ ok: boolean; status: number; json: { success?: boolean; data?: T; error?: unknown; errorCode?: string } }> {
+  const headers: Record<string, string> = {
+    ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    // The browser session is an httpOnly cookie; a real bearer token is only sent when one is passed.
+    ...(options.token && options.token !== COOKIE_SESSION ? { Authorization: `Bearer ${options.token}` } : {}),
+    ...(options.extraHeaders ?? {}),
+  };
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: options.method ?? 'GET',
+      credentials: 'include',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    return { ok: false, status: 0, json: { error: 'Could not reach Clip Network. Check your connection and retry.' } };
+  }
+  const json = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    data?: T;
+    error?: unknown;
+    errorCode?: string;
+  };
+  if (json.error !== undefined && typeof json.error !== 'string') json.error = readableError(json.error);
+  // A technical server message ("Unauthorized", "Internal server error", an exception) is replaced by plain
+  // words, or dropped so the page shows its own plain fallback. Plain sentences pass through unchanged.
+  if (typeof json.error === 'string' && looksTechnical(json.error)) json.error = plainErrorFor(res.status);
+  return { ok: res.ok, status: res.status, json };
+}
+
+/** Plain words for a failed request whose server message was technical; undefined lets the page use its own. */
+function plainErrorFor(status: number): string | undefined {
+  if (status === 401) return 'You were signed out. Sign in again and retry.';
+  if (status === 403) return 'Your role does not allow this. Ask a workspace owner or admin.';
+  if (status === 404) return 'We could not find that. It may have been removed.';
+  if (status === 429) return 'Too many tries in a short time. Wait a minute and try again.';
+  if (status >= 500) return 'Something went wrong on our side. Try again in a minute.';
+  return undefined;
+}
+
+/** "workspaceName" -> "Workspace name". */
+function readableFieldName(field: string): string {
+  const words = field.replace(/[_-]+/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2').trim().toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** Turn a validation error object ({ formErrors, fieldErrors }) into one sentence a person can act on. */
+function readableError(error: unknown): string {
+  const fallback = 'Please check the form and try again.';
+  if (!error || typeof error !== 'object') return fallback;
+  const { formErrors, fieldErrors, message } = error as {
+    formErrors?: unknown;
+    fieldErrors?: Record<string, unknown>;
+    message?: unknown;
+  };
+  if (Array.isArray(formErrors) && typeof formErrors[0] === 'string' && formErrors[0]) return formErrors[0];
+  if (fieldErrors && typeof fieldErrors === 'object') {
+    for (const [field, messages] of Object.entries(fieldErrors)) {
+      if (Array.isArray(messages) && typeof messages[0] === 'string' && messages[0]) {
+        return `${readableFieldName(field)}: ${messages[0]}`;
+      }
+    }
+  }
+  if (typeof message === 'string' && message) return message;
+  return fallback;
+}

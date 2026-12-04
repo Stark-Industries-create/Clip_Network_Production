@@ -1,0 +1,125 @@
+import { describe, expect, it } from 'vitest';
+import { captionLanguages, parseJson3Words, punctuateByPauses } from '../engines/editing/recording-analysis.js';
+import { channelSlug, parseListingLine, recordingUrls } from '../engines/editing/recording-sources.js';
+
+describe('Twitch and Kick recording discovery', () => {
+  it('reads channel slugs only from real Twitch and Kick channel URLs', () => {
+    expect(channelSlug('TWITCH', 'https://www.twitch.tv/NASA')).toBe('nasa');
+    expect(channelSlug('TWITCH', 'https://twitch.tv/nasa/videos')).toBe('nasa');
+    expect(channelSlug('KICK', 'https://kick.com/xqc')).toBe('xqc');
+    expect(channelSlug('KICK', 'https://www.twitch.tv/xqc')).toBeNull();
+    expect(channelSlug('TWITCH', 'https://www.twitch.tv/videos/2920156347')).toBeNull();
+    expect(recordingUrls('TWITCH', 'nasa').list).toBe('https://www.twitch.tv/nasa/videos?filter=archives&sort=time');
+    expect(recordingUrls('KICK', 'xqc').live).toBe('https://kick.com/xqc');
+  });
+
+  it('parses listing lines into recordings, rejecting foreign ids', () => {
+    expect(parseListingLine('TWITCH', 'nasa', '["v2920156347","U.S. Spacewalk 101",null]')).toMatchObject({
+      externalVideoId: 'v2920156347', videoUrl: 'https://www.twitch.tv/videos/2920156347', title: 'U.S. Spacewalk 101', streamStatus: 'REPLAY',
+    });
+    const kick = parseListingLine('KICK', 'xqc', '["01a204bb-f2e0-7379-bdd1-a56390f10160","GTA",1795375756]');
+    expect(kick).toMatchObject({ videoUrl: 'https://kick.com/xqc/videos/01a204bb-f2e0-7379-bdd1-a56390f10160' });
+    expect(kick!.publishedAt.getTime()).toBe(1795375756000);
+    // Twitch's listing has no date: the broadcast start comes from the thumbnail URL.
+    const vod = parseListingLine('TWITCH', 'lacy', JSON.stringify(['v2939638120', 'GTA', null,
+      'https://static-cdn.jtvnw.net/cf_vods/d2nvs31859zcd8/893a544b7665ec396b5e_lacy_317959676791_1795550348//thumb/thumb0-320x180.jpg', 25064]));
+    expect(vod!.publishedAt.getTime()).toBe(1795550348000);
+    expect(vod!.durationSec).toBe(25064);
+    expect(parseListingLine('TWITCH', 'nasa', '["../../etc","x",null]')).toBeNull();
+    expect(parseListingLine('KICK', 'xqc', '[download] something')).toBeNull();
+  });
+});
+
+describe('Caption-first analysis', () => {
+  it('reads per-word times from an automatic json3 track and line times from a manual one', () => {
+    const auto = parseJson3Words({ events: [
+      { tStartMs: 96240, dDurationMs: 4000, segs: [{ utf8: 'and' }, { utf8: ' so', tOffsetMs: 199 }, { utf8: ' tell', tOffsetMs: 559 }] },
+      { tStartMs: 98000, segs: [{ utf8: '\n' }] },
+    ] });
+    expect(auto.map(w => [w.text, w.startSec])).toEqual([['and', 96.24], ['so', 96.439], ['tell', 96.799]]);
+    expect(auto[0]!.endSec).toBeCloseTo(96.439);
+    expect(auto[2]!.endSec).toBeCloseTo(100.24);
+    const manual = parseJson3Words({ events: [{ tStartMs: 0, dDurationMs: 2000, segs: [{ utf8: 'Hello there.' }] }] });
+    expect(manual.map(w => w.text)).toEqual(['Hello', 'there.']);
+    expect(manual[1]!.endSec).toBeCloseTo(2);
+    expect(parseJson3Words(null)).toEqual([]);
+  });
+
+  it('marks sentence edges at pauses when automatic captions have no punctuation', () => {
+    const cues = punctuateByPauses([
+      { startSec: 0, endSec: 2, text: 'and so tell me' },
+      { startSec: 2.1, endSec: 3, text: 'how it works' },
+      { startSec: 4, endSec: 5, text: 'well it is simple' },
+    ]);
+    expect(cues.map(c => c.text)).toEqual(['And so tell me', 'how it works.', 'Well it is simple.']);
+    const already = [{ startSec: 0, endSec: 1, text: 'Done.' }];
+    expect(punctuateByPauses(already)).toBe(already);
+  });
+
+  it('requests the spoken-language transcript, never a machine translation', () => {
+    expect(captionLanguages('auto')).toBe('.*-orig');
+    expect(captionLanguages('ne')).toBe('ne,ne-orig');
+  });
+});
+
+describe('FFmpeg whisper filter output', () => {
+  it('reads lines whose spoken text contains unescaped quotes instead of failing the clip', async () => {
+    const { parseWhisperFilterLine } = await import('../engines/editing/speech-timing.js');
+    expect(parseWhisperFilterLine('{"start":120,"end":480,"text":" hello"}')).toEqual({ start: 120, end: 480, text: ' hello' });
+    expect(parseWhisperFilterLine('{"start":500,"end":900,"text":" "Voyager""}')).toEqual({ start: 500, end: 900, text: ' "Voyager"' });
+    expect(parseWhisperFilterLine('')).toBeNull();
+    expect(parseWhisperFilterLine('garbage')).toBeNull();
+  });
+});
+
+describe('Analysis failure reasons', () => {
+  it('turns tool errors into reasons users can act on', async () => {
+    const { describeAnalysisError } = await import('../engines/editing/source-automation.js');
+    expect(describeAnalysisError(new Error("ERROR: [youtube] x: Sign in to confirm you're not a bot"))).toMatch(/sign-in check/);
+    expect(describeAnalysisError(new Error('ERROR: Private video. Sign in if you have been granted access'))).toMatch(/private, members-only or removed/);
+    expect(describeAnalysisError(new Error('HTTP Error 429: Too Many Requests'))).toMatch(/limiting downloads/);
+    expect(describeAnalysisError(new Error('something else'))).toBe("We could not finish checking this recording. We'll try again automatically.");
+    expect(describeAnalysisError(new Error('The English-only whisper model cannot transcribe "ne". Configure a multilingual model.')))
+      .toBe("We can't make captions in this language yet. Contact support.");
+  });
+});
+
+describe('Creator handles', () => {
+  it('accepts channel names from URLs, drops a leading @, and rejects anything else', async () => {
+    const { CreateCreatorRequestSchema } = await import('@clip-network/shared');
+    const base = { displayName: 'Some Creator', platform: 'YOUTUBE', channelUrl: 'https://www.youtube.com/@some.creator-1' };
+    const handle = (value: string) => CreateCreatorRequestSchema.safeParse({ ...base, handle: value });
+    expect(handle('  @some.creator-1_x ').data?.handle).toBe('some.creator-1_x');
+    expect(handle('bad handle!!').success).toBe(false);
+    expect(handle('a').success).toBe(false);
+    expect(handle('bad handle!!').error?.issues[0]?.message).toBe('Use the channel name from its URL — letters, numbers, _ . - only.');
+  });
+
+  it('reports missing or short fields in plain English, not validator wording', async () => {
+    const { CreateCreatorRequestSchema } = await import('@clip-network/shared');
+    const result = CreateCreatorRequestSchema.safeParse({ handle: 'someone', displayName: 'X', platform: 'TWITCH' });
+    const fieldErrors = result.error?.flatten().fieldErrors as Record<string, string[]> | undefined;
+    expect(fieldErrors?.['displayName']?.[0]).toBe('Use at least 2 characters.');
+    expect(fieldErrors?.['channelUrl']?.[0]).toBe('This field is required.');
+  });
+});
+
+describe('Clip titles', () => {
+  it('titles each clip from its own words, not the recording title', async () => {
+    const { clipTitle } = await import('../engines/editing/source-automation.js');
+    const source = 'THE EYES OF GHANA (Full Film)';
+    expect(clipTitle('So um we landed in Accra this morning. Can you believe this crowd is waiting for me? Let us go.', source))
+      .toBe('Can you believe this crowd is waiting for me?');
+    expect(clipTitle('And this is the oldest market in the whole country, it has been here for 300 years.', source))
+      .toBe('This is the oldest market in the whole country, it has been here for…');
+    expect(clipTitle('uh yeah', source)).toBe(source);
+  });
+});
+
+describe('Clip title cleanup', () => {
+  it('drops caption markers and leading filler', async () => {
+    const { clipTitle } = await import('../engines/editing/source-automation.js');
+    expect(clipTitle('>> And why do you always keep the lights on at night?', 'Source')).toBe('Why do you always keep the lights on at night?');
+    expect(clipTitle('[Music] So the mission took forty nine years to reach one light day.', 'Source')).toBe('The mission took forty nine years to reach one light day');
+  });
+});

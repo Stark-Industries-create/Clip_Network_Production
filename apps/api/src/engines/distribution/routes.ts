@@ -1,0 +1,723 @@
+import type { FastifyInstance } from 'fastify';
+import type { Prisma, PrismaClient } from '@prisma/client';
+import {
+  AnalyticsQuerySchema,
+  CalendarQuerySchema,
+  CreateRouteRuleRequestSchema,
+  UpdatePublishPostRequestSchema,
+  PostClipRequestSchema,
+  CreateSocialAccountRequestSchema,
+  ToggleAutoPublishRequestSchema,
+} from '@clip-network/shared';
+import { encryptSecret } from '@clip-network/shared/crypto';
+import { requireAuth, requirePermission } from '../../auth.js';
+import { effectivePlan, planLimitError } from '../../billing-period.js';
+import { changePlatformSchedule, ensureRoutePosts, refreshAccount, schedulingPlatform } from './publish-clip.js';
+import { fetchDirectProfile, readDirectCredential } from '../../integrations/direct-social.js';
+import { createPresignedS3Url, getS3StorageConfig } from '../../integrations/storage.js';
+import { VISIBILITIES } from '../../integrations/direct-video.js';
+import { refreshStaleMetrics } from './post-metrics.js';
+import { analyticsCsv, buildAnalytics } from './analytics.js';
+import { REVOKE_HELP, revokeStoredToken } from '../../integrations/token-revoke.js';
+import { SOCIAL_PLATFORM_NAMES, validatePostForPlatform } from '../../integrations/publishing.js';
+import { getPipelineOutcomes, getPipelineStatus } from './pipeline.js';
+import { clipDestinations, pipelineSpeed } from './destinations.js';
+import { SAFE_SOCIAL_ACCOUNT, scheduleProblem, type ExecutePublishPost, type LogAudit } from '../shared.js';
+
+/**
+ * Distribution engine routes: linked social accounts, creator -> account posting rules, the publish
+ * queue, pipeline status and post analytics. OAuth connect flows live in `integrations/direct-social-routes.ts`
+ * and `integrations/instagram-connect.ts`.
+ */
+type Deps = {
+  logAudit: LogAudit;
+  executePublishPost: ExecutePublishPost;
+};
+
+export function registerDistributionRoutes(app: FastifyInstance, prisma: PrismaClient, deps: Deps) {
+  const { logAudit, executePublishPost } = deps;
+
+  /**
+   * A new or re-enabled route also receives the creator's clips from the last 14 days. Clips a person
+   * already approved are published to it now; the rest follow the normal approval or auto-post rules.
+   */
+  async function routeRecentClips(creatorId: string, workspaceId: string, userId?: string) {
+    const created = await ensureRoutePosts(prisma, workspaceId, { creatorId, sinceDays: 14 });
+    if (!created.length) return 0;
+    const approved = await prisma.publishPost.findMany({
+      where: { id: { in: created }, clipJob: { approvalStatus: 'APPROVED', executionStatus: 'COMPLETED' } }, select: { id: true },
+    });
+    for (const post of approved) await executePublishPost(post.id, workspaceId, userId);
+    return created.length;
+  }
+
+  // ============================================================================
+  // Tenant-Scoped Linked Social Accounts (AES-256-GCM Encrypted Vault)
+  // ============================================================================
+
+  app.get('/api/v1/social-accounts', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const accounts = await prisma.socialAccount.findMany({
+      where: { workspaceId: ctx.workspaceId },
+      include: { routes: { include: { creator: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    return {
+      success: true,
+      data: accounts.map(({ encryptedToken, ...safe }) => ({
+        ...safe,
+        hasEncryptedToken: Boolean(encryptedToken),
+      })),
+    };
+  });
+
+  app.post('/api/v1/social-accounts', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const parsed = CreateSocialAccountRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: parsed.error.flatten() });
+    }
+    const workspace = await prisma.workspace.findUnique({ where: { id: ctx.workspaceId } });
+    const effective = await effectivePlan(prisma, workspace);
+    const { plan } = effective;
+    const currentCount = await prisma.socialAccount.count({ where: { workspaceId: ctx.workspaceId } });
+    if (currentCount >= plan.maxSocialAccounts) {
+      return reply.status(402).send({
+        success: false,
+        errorCode: 'PLAN_LIMIT_REACHED',
+        error: planLimitError(effective, `Your ${plan.name} plan allows up to ${plan.maxSocialAccounts} linked social accounts.`),
+      });
+    }
+
+    const d = parsed.data;
+    if (d.platform !== 'X' && d.accessToken) {
+      return reply.status(400).send({ success: false, error: 'Use the Connect button to link this account.' });
+    }
+    const encryptedToken = d.accessToken ? encryptSecret(d.accessToken) : null;
+    const postizKey = process.env['POSTIZ_API_KEY']?.trim();
+    const integrationMode =
+      postizKey && postizKey.length > 8 && encryptedToken ? 'LIVE_OAUTH' : 'SANDBOX_SIMULATED';
+
+    const created = await prisma.socialAccount.create({
+      data: {
+        workspaceId: ctx.workspaceId,
+        platform: d.platform,
+        accountName: d.accountName,
+        accountHandle: d.accountHandle,
+        encryptedToken,
+        autoPublishApproved: d.autoPublishApproved,
+        timezone: d.timezone,
+        integrationMode,
+      },
+    });
+
+    await logAudit(
+      'SOCIAL_ACCOUNT_LINKED',
+      'SocialAccount',
+      created.id,
+      {
+        platform: created.platform,
+        accountHandle: created.accountHandle,
+        autoPublishApproved: created.autoPublishApproved,
+        integrationMode,
+      },
+      ctx.workspaceId,
+      ctx.userId,
+    );
+
+    const { encryptedToken: _omitted, ...safe } = created;
+    return reply.status(201).send({
+      success: true,
+      data: { ...safe, hasEncryptedToken: Boolean(_omitted) },
+    });
+  });
+
+  /** Who can see this account's uploads, where the platform supports it (YouTube). */
+  app.patch('/api/v1/social-accounts/:id/visibility', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const { visibility } = (request.body ?? {}) as { visibility?: unknown };
+    if (typeof visibility !== 'string' || !(VISIBILITIES as readonly string[]).includes(visibility)) {
+      return reply.status(400).send({ success: false, error: 'Choose public, unlisted or private.' });
+    }
+    const updated = await prisma.socialAccount.updateMany({ where: { id, workspaceId: ctx.workspaceId }, data: { visibility } });
+    if (!updated.count) return reply.status(404).send({ success: false, error: 'That social account is no longer connected.' });
+    await logAudit('SOCIAL_ACCOUNT_VISIBILITY_CHANGED', 'SocialAccount', id, { visibility }, ctx.workspaceId, ctx.userId);
+    return { success: true, data: { id, visibility } };
+  });
+
+  app.patch('/api/v1/social-accounts/:id/auto-publish', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const parsed = ToggleAutoPublishRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: parsed.error.flatten() });
+    }
+    const existing = await prisma.socialAccount.findFirst({
+      where: { id, workspaceId: ctx.workspaceId },
+    });
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'That social account is no longer connected.' });
+    }
+    const updated = await prisma.socialAccount.update({
+      where: { id: existing.id },
+      data: { autoPublishApproved: parsed.data.autoPublishApproved },
+    });
+    await logAudit(
+      'AUTO_PUBLISH_POLICY_UPDATED',
+      'SocialAccount',
+      updated.id,
+      { autoPublishApproved: updated.autoPublishApproved },
+      ctx.workspaceId,
+      ctx.userId,
+    );
+    const { encryptedToken: _omitted, ...safe } = updated;
+    return { success: true, data: safe };
+  });
+
+  app.delete('/api/v1/social-accounts/:id', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.socialAccount.findFirst({
+      where: { id, workspaceId: ctx.workspaceId },
+    });
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'That social account is no longer connected.' });
+    }
+    // Withdraw the platform sign-in too, where the platform allows it; the stored token is deleted either way.
+    const revoked = await revokeStoredToken(existing.encryptedToken);
+    await prisma.socialAccount.delete({ where: { id: existing.id } });
+    await logAudit('SOCIAL_ACCOUNT_DISCONNECTED', 'SocialAccount', existing.id,
+      { accountHandle: existing.accountHandle, signIn: revoked.outcome }, ctx.workspaceId, ctx.userId);
+    const help = revoked.outcome === 'NOT_SUPPORTED' && revoked.provider ? REVOKE_HELP[revoked.provider] ?? null
+      : revoked.outcome === 'FAILED' ? 'We could not reach the platform to withdraw access. You can remove Clip Network in the app settings of that account.' : null;
+    return { success: true, data: { signIn: revoked.outcome, help } };
+  });
+
+  // Re-reads a connected account's name, handle and photo and checks its sign-in still works.
+  app.post('/api/v1/social-accounts/:id/refresh', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const account = await prisma.socialAccount.findFirst({ where: { id, workspaceId: ctx.workspaceId } });
+    if (!account) return reply.status(404).send({ success: false, error: 'That social account is no longer connected.' });
+    const credential = account.encryptedToken ? readDirectCredential(account.encryptedToken) : null;
+    if (!credential || !account.encryptedToken) {
+      return reply.status(409).send({ success: false, error: 'This account is linked through a publishing partner. Update it there.' });
+    }
+    try {
+      const refreshed = await refreshAccount(prisma, account.id, account.encryptedToken, credential);
+      const profile = await fetchDirectProfile(refreshed);
+      const updated = await prisma.socialAccount.update({
+        where: { id: account.id },
+        data: {
+          accountName: profile.name, avatarUrl: profile.avatarUrl ?? account.avatarUrl, status: 'CONNECTED', lastCheckedAt: new Date(),
+          // The handle is part of a unique key; keep the old one if another linked account already uses the new one.
+          ...(profile.handle !== account.accountHandle && !await prisma.socialAccount.findFirst({
+            where: { workspaceId: ctx.workspaceId, platform: account.platform, accountHandle: profile.handle }, select: { id: true },
+          }) ? { accountHandle: profile.handle } : {}),
+        },
+        ...SAFE_SOCIAL_ACCOUNT,
+      });
+      await logAudit('SOCIAL_ACCOUNT_REFRESHED', 'SocialAccount', account.id, { accountHandle: updated.accountHandle }, ctx.workspaceId, ctx.userId);
+      return { success: true, data: updated };
+    } catch (error) {
+      console.warn('Social account refresh failed', account.id, error instanceof Error ? error.message.slice(0, 200) : 'UnknownError');
+      await prisma.socialAccount.update({ where: { id: account.id }, data: { status: 'NEEDS_RECONNECT', lastCheckedAt: new Date() } });
+      return reply.status(409).send({ success: false, error: 'The platform did not accept this account\'s sign-in. Reconnect it from Social Accounts.' });
+    }
+  });
+
+  // One preferred account per platform: new posting rules start with it.
+  app.patch('/api/v1/social-accounts/:id/default', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const { isDefault } = (request.body ?? {}) as { isDefault?: unknown };
+    if (typeof isDefault !== 'boolean') return reply.status(400).send({ success: false, error: 'Choose whether this is the default account.' });
+    const account = await prisma.socialAccount.findFirst({ where: { id, workspaceId: ctx.workspaceId } });
+    if (!account) return reply.status(404).send({ success: false, error: 'That social account is no longer connected.' });
+    await prisma.$transaction([
+      ...(isDefault ? [prisma.socialAccount.updateMany({
+        where: { workspaceId: ctx.workspaceId, platform: account.platform, id: { not: account.id } }, data: { isDefault: false },
+      })] : []),
+      prisma.socialAccount.update({ where: { id: account.id }, data: { isDefault } }),
+    ]);
+    await logAudit('SOCIAL_ACCOUNT_DEFAULT_CHANGED', 'SocialAccount', account.id, { isDefault }, ctx.workspaceId, ctx.userId);
+    return { success: true, data: { id: account.id, isDefault } };
+  });
+
+  // ============================================================================
+  // Tenant-Scoped Creator -> Social Account Routing Rules
+  // ============================================================================
+
+  app.get('/api/v1/routes', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const routes = await prisma.creatorRouteRule.findMany({
+      where: { workspaceId: ctx.workspaceId },
+      include: { creator: true, socialAccount: SAFE_SOCIAL_ACCOUNT },
+      orderBy: { createdAt: 'desc' },
+    });
+    return {
+      success: true,
+      data: routes.map((r) => ({
+        ...r,
+        hashtags: JSON.parse(r.hashtagsJson) as string[],
+      })),
+    };
+  });
+
+  app.post('/api/v1/routes', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const parsed = CreateRouteRuleRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      // A bad caption template gets its own sentence (the web app shows a string error as is).
+      const templateIssue = parsed.error.issues.find((issue) => issue.path[0] === 'captionTemplate' && issue.code === 'custom');
+      return reply.status(400).send({ success: false, error: templateIssue ? templateIssue.message : parsed.error.flatten() });
+    }
+    const d = parsed.data;
+    const [creator, account] = await Promise.all([
+      prisma.creatorAccount.findFirst({ where: { id: d.creatorId, workspaceId: ctx.workspaceId } }),
+      prisma.socialAccount.findFirst({ where: { id: d.socialAccountId, workspaceId: ctx.workspaceId } }),
+    ]);
+    if (!creator || !account) {
+      return reply.status(404).send({
+        success: false,
+        error: 'That creator or social account no longer exists in this workspace.',
+      });
+    }
+
+    const created = await prisma.creatorRouteRule.create({
+      data: {
+        workspaceId: ctx.workspaceId,
+        creatorId: d.creatorId,
+        socialAccountId: d.socialAccountId,
+        minComplianceScore: d.minComplianceScore,
+        captionTemplate: d.captionTemplate,
+        hashtagsJson: JSON.stringify(d.hashtags),
+        enabled: d.enabled,
+      },
+      include: { creator: true, socialAccount: SAFE_SOCIAL_ACCOUNT },
+    });
+    await logAudit(
+      'CREATOR_ROUTE_LINKED',
+      'CreatorRouteRule',
+      created.id,
+      { creatorId: d.creatorId, socialAccountId: d.socialAccountId },
+      ctx.workspaceId,
+      ctx.userId,
+    );
+    const backfilled = d.enabled ? await routeRecentClips(d.creatorId, ctx.workspaceId, ctx.userId) : 0;
+    return reply.status(201).send({
+      success: true,
+      data: { ...created, hashtags: d.hashtags, backfilledPosts: backfilled },
+    });
+  });
+
+  app.patch('/api/v1/routes/:id', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.creatorRouteRule.findFirst({
+      where: { id, workspaceId: ctx.workspaceId },
+    });
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'That posting rule no longer exists.' });
+    }
+    const body = (request.body ?? {}) as { enabled?: boolean; minComplianceScore?: number };
+    const updated = await prisma.creatorRouteRule.update({
+      where: { id: existing.id },
+      data: {
+        ...(typeof body.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+        ...(typeof body.minComplianceScore === 'number' ? { minComplianceScore: body.minComplianceScore } : {}),
+      },
+      include: { creator: true, socialAccount: SAFE_SOCIAL_ACCOUNT },
+    });
+    const backfilled = body.enabled === true && !existing.enabled
+      ? await routeRecentClips(updated.creatorId, ctx.workspaceId, ctx.userId) : 0;
+    return { success: true, data: { ...updated, hashtags: JSON.parse(updated.hashtagsJson) as string[], backfilledPosts: backfilled } };
+  });
+
+  app.delete('/api/v1/routes/:id', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { id } = request.params as { id: string };
+    const existing = await prisma.creatorRouteRule.findFirst({
+      where: { id, workspaceId: ctx.workspaceId },
+    });
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'That posting rule no longer exists.' });
+    }
+    await prisma.creatorRouteRule.delete({ where: { id: existing.id } });
+    return { success: true };
+  });
+
+  // ============================================================================
+  // Tenant-Scoped Publish Queue
+  // ============================================================================
+
+  app.get('/api/v1/publish-queue', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const posts = await prisma.publishPost.findMany({
+      where: { workspaceId: ctx.workspaceId },
+      include: { clipJob: { include: { creator: true } }, socialAccount: SAFE_SOCIAL_ACCOUNT },
+      orderBy: { createdAt: 'desc' },
+    });
+    return { success: true, data: posts };
+  });
+
+  app.post('/api/v1/publish-queue/:postId/publish', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const { postId } = request.params as { postId: string };
+    const body = (request.body ?? {}) as { sendTikTokDraft?: boolean };
+    const res = await executePublishPost(postId, ctx.workspaceId, ctx.userId, ctx.authMethod === 'SESSION' && body.sendTikTokDraft === true);
+    if (!res) return reply.status(404).send({ success: false, error: 'That post no longer exists.' });
+    if (!['SUBMITTED', 'PUBLISHED_LIVE', 'PUBLISHED_SANDBOX'].includes(res.status)) {
+      return reply.status(409).send({ success: false, error: res.errorMessage ?? 'Post is not eligible for publishing.' });
+    }
+    return { success: true, data: res };
+  });
+
+  /** Statuses a person can still change: the post has not reached the platform. */
+  const EDITABLE = ['AWAITING_APPROVAL', 'SCHEDULED', 'FAILED', 'BLOCKED'];
+
+  // Change a post's caption or posting time before it goes out.
+  app.patch('/api/v1/publish-queue/:postId', async (request, reply) => {
+    const ctx = await requirePermission(prisma, request, reply, 'post.schedule');
+    if (!ctx) return;
+    const { postId } = request.params as { postId: string };
+    const parsed = UpdatePublishPostRequestSchema.safeParse(request.body);
+    if (!parsed.success) return reply.status(400).send({ success: false, error: parsed.error.flatten() });
+    const post = await prisma.publishPost.findFirst({ where: { id: postId, workspaceId: ctx.workspaceId }, include: { clipJob: true } });
+    if (!post) return reply.status(404).send({ success: false, error: 'That post no longer exists.' });
+    // Already on YouTube or Facebook, waiting to go live: only its time can change, and the platform changes it.
+    const heldBy = schedulingPlatform(post);
+    if (heldBy) {
+      if (parsed.data.captionText !== undefined) {
+        return reply.status(409).send({ success: false, error: heldBy === 'YouTube'
+          ? 'This Short is already on YouTube. Change its title and description in YouTube Studio.'
+          : 'This Reel is already on Facebook. Change its description in Meta Business Suite.' });
+      }
+      if (parsed.data.scheduledFor === undefined) return { success: true, data: post };
+      if (parsed.data.scheduledFor === null) {
+        return reply.status(409).send({ success: false, error: `This post is already on ${heldBy} waiting to go live. Pick a new time or cancel it.` });
+      }
+      const at = new Date(parsed.data.scheduledFor);
+      const problem = scheduleProblem(at) ?? await changePlatformSchedule(prisma, post.id, ctx.workspaceId, at);
+      if (problem) return reply.status(409).send({ success: false, error: problem });
+      await logAudit('POST_UPDATED', 'PublishPost', post.id, { scheduledFor: parsed.data.scheduledFor, heldBy }, ctx.workspaceId, ctx.userId);
+      return { success: true, data: await prisma.publishPost.findUniqueOrThrow({ where: { id: post.id } }) };
+    }
+    if (!EDITABLE.includes(post.status) || post.externalPostId) {
+      return reply.status(409).send({ success: false, error: 'This post already went out, so it can no longer be changed.' });
+    }
+    const data: Prisma.PublishPostUpdateInput = {};
+    if (parsed.data.captionText !== undefined) {
+      const validation = validatePostForPlatform({ platform: post.platform, durationSec: post.clipJob.durationSec, captionText: parsed.data.captionText });
+      if (!validation.valid) return reply.status(400).send({ success: false, error: validation.errors.join(' ') });
+      data.captionText = parsed.data.captionText;
+    }
+    if (parsed.data.scheduledFor !== undefined) {
+      const at = parsed.data.scheduledFor === null ? null : new Date(parsed.data.scheduledFor);
+      if (at) {
+        const problem = scheduleProblem(at);
+        if (problem) return reply.status(400).send({ success: false, error: problem });
+      }
+      const approved = post.clipJob.approvalStatus === 'APPROVED';
+      data.scheduledFor = at;
+      // A person picking a time starts the retry count again.
+      data.publishAttempts = 0;
+      if (post.status !== 'BLOCKED') {
+        // An approved clip waits for the time; one still in review keeps the time for when it is approved.
+        data.status = at && approved ? 'SCHEDULED' : 'AWAITING_APPROVAL';
+        data.errorMessage = null;
+      }
+    }
+    const updated = await prisma.publishPost.updateMany({
+      where: { id: post.id, status: post.status, externalPostId: null }, data: data as Prisma.PublishPostUpdateManyMutationInput,
+    });
+    if (!updated.count) return reply.status(409).send({ success: false, error: 'This post changed meanwhile. Reload and try again.' });
+    await logAudit('POST_UPDATED', 'PublishPost', post.id, {
+      ...(data.captionText !== undefined ? { caption: true } : {}),
+      ...(parsed.data.scheduledFor !== undefined ? { scheduledFor: parsed.data.scheduledFor } : {}),
+    }, ctx.workspaceId, ctx.userId);
+    return { success: true, data: await prisma.publishPost.findUniqueOrThrow({ where: { id: post.id } }) };
+  });
+
+  /**
+   * Post one clip to accounts a person picks, without a posting rule: the direct "post this clip there"
+   * path. An approved clip goes out now (or waits for its time); a clip still in review gets its posts
+   * ready and they go out when it is approved. Optionally the creator's future clips follow (a rule per
+   * account, added without back-filling older clips).
+   */
+  app.post('/api/v1/clips/:clipId/posts', async (request, reply) => {
+    const ctx = await requirePermission(prisma, request, reply, 'post.schedule');
+    if (!ctx) return;
+    const { clipId } = request.params as { clipId: string };
+    const parsed = PostClipRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({ success: false, error: parsed.error.issues[0]?.message ?? 'Check the accounts, caption and time.' });
+    }
+    const d = parsed.data;
+    const clip = await prisma.clipJob.findFirst({
+      where: { id: clipId, workspaceId: ctx.workspaceId },
+      select: {
+        id: true, title: true, creatorId: true, archivedAt: true, compliancePassed: true, approvalStatus: true,
+        executionStatus: true, durationSec: true,
+        creator: { select: { tagsJson: true } },
+        publishPosts: { select: { socialAccountId: true } },
+      },
+    });
+    if (!clip) return reply.status(404).send({ success: false, error: 'That clip no longer exists.' });
+    if (clip.archivedAt) return reply.status(409).send({ success: false, error: 'Restore this clip from the archive before posting it.' });
+    if (['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(clip.executionStatus)) {
+      return reply.status(409).send({ success: false, error: 'This clip could not be made, so there is nothing to post.' });
+    }
+    if (!clip.compliancePassed || ['REJECTED', 'DISQUALIFIED'].includes(clip.approvalStatus)) {
+      return reply.status(409).send({ success: false, error: 'Only clips that pass your brand rules and were not rejected can be posted.' });
+    }
+    const at = d.scheduledFor ? new Date(d.scheduledFor) : null;
+    if (at) {
+      const problem = scheduleProblem(at);
+      if (problem) return reply.status(400).send({ success: false, error: problem });
+    }
+    const ids = [...new Set(d.socialAccountIds)];
+    const accounts = await prisma.socialAccount.findMany({
+      where: { workspaceId: ctx.workspaceId, id: { in: ids } },
+      select: { id: true, platform: true, accountHandle: true, status: true, integrationMode: true },
+    });
+    if (accounts.length !== ids.length) {
+      return reply.status(404).send({ success: false, error: 'One of those accounts is no longer connected to this workspace.' });
+    }
+    const signedOut = accounts.find((a) => a.status !== 'CONNECTED');
+    if (signedOut) return reply.status(409).send({ success: false, error: `Sign in to ${signedOut.accountHandle} again before posting to it.` });
+
+    const tags = (JSON.parse(clip.creator.tagsJson) as string[])
+      .map((tag) => (tag.startsWith('#') ? tag : `#${tag.replace(/\s+/g, '')}`));
+    const captionText = d.captionText ?? [clip.title, ...tags].join(' ').trim();
+    for (const account of accounts) {
+      const check = validatePostForPlatform({ platform: account.platform, durationSec: clip.durationSec, captionText });
+      if (!check.valid) {
+        const name = (SOCIAL_PLATFORM_NAMES as Record<string, string>)[account.platform] ?? account.platform;
+        return reply.status(400).send({ success: false, error: `${name}: ${check.errors.join(' ')}` });
+      }
+    }
+
+    const approved = clip.approvalStatus === 'APPROVED' && clip.executionStatus === 'COMPLETED';
+    const already = new Set(clip.publishPosts.map((post) => post.socialAccountId));
+    const created: string[] = [];
+    let skipped = 0;
+    for (const account of accounts) {
+      if (already.has(account.id)) { skipped += 1; continue; }
+      try {
+        const post = await prisma.publishPost.create({
+          data: {
+            workspaceId: ctx.workspaceId, clipJobId: clip.id, socialAccountId: account.id, platform: account.platform,
+            idempotencyKey: `clip-${clip.id}-acct-${account.id}`, captionText, scheduledFor: at,
+            status: approved && at ? 'SCHEDULED' : 'AWAITING_APPROVAL', executionMode: account.integrationMode,
+          },
+          select: { id: true },
+        });
+        created.push(post.id);
+      } catch (error) {
+        // Another request added the same post first.
+        if ((error as { code?: string }).code !== 'P2002') throw error;
+        skipped += 1;
+      }
+    }
+
+    let published = 0;
+    if (approved && !at) {
+      for (const id of created) {
+        const result = await executePublishPost(id, ctx.workspaceId, ctx.userId);
+        if (result && ['SUBMITTED', 'PUBLISHED_LIVE', 'PUBLISHED_SANDBOX'].includes(result.status)) published += 1;
+      }
+    }
+
+    let routed = 0;
+    if (d.alsoRouteFuture) {
+      for (const account of accounts) {
+        const rule = await prisma.creatorRouteRule.findFirst({ where: { creatorId: clip.creatorId, socialAccountId: account.id } });
+        if (!rule) {
+          await prisma.creatorRouteRule.create({ data: { workspaceId: ctx.workspaceId, creatorId: clip.creatorId, socialAccountId: account.id } });
+          routed += 1;
+        } else if (!rule.enabled) {
+          await prisma.creatorRouteRule.update({ where: { id: rule.id }, data: { enabled: true } });
+          routed += 1;
+        }
+      }
+    }
+
+    await logAudit('CLIP_POSTS_ADDED', 'ClipJob', clip.id, {
+      accounts: created.length, skipped, scheduledFor: at?.toISOString() ?? null, routed,
+    }, ctx.workspaceId, ctx.userId);
+    return reply.status(201).send({
+      success: true,
+      data: { created: created.length, skipped, published, routed, waitingForApproval: !approved, scheduledFor: at?.toISOString() ?? null },
+    });
+  });
+
+  app.post('/api/v1/publish-queue/:postId/cancel', async (request, reply) => {
+    const ctx = await requirePermission(prisma, request, reply, 'post.schedule');
+    if (!ctx) return;
+    const { postId } = request.params as { postId: string };
+    const existing = await prisma.publishPost.findFirst({ where: { id: postId, workspaceId: ctx.workspaceId } });
+    const heldBy = existing ? schedulingPlatform(existing) : null;
+    if (heldBy) {
+      const problem = await changePlatformSchedule(prisma, postId, ctx.workspaceId, null);
+      if (problem) return reply.status(409).send({ success: false, error: problem });
+      await logAudit('POST_CANCELLED', 'PublishPost', postId, { heldBy, outcome: heldBy === 'YouTube' ? 'kept private' : 'removed' }, ctx.workspaceId, ctx.userId);
+      return { success: true, data: await prisma.publishPost.findUniqueOrThrow({ where: { id: postId } }) };
+    }
+    const cancelled = await prisma.publishPost.updateMany({
+      where: { id: postId, workspaceId: ctx.workspaceId, status: { in: EDITABLE }, externalPostId: null },
+      data: { status: 'CANCELLED', errorMessage: null },
+    });
+    if (!cancelled.count) {
+      const exists = await prisma.publishPost.findFirst({ where: { id: postId, workspaceId: ctx.workspaceId }, select: { id: true } });
+      return exists
+        ? reply.status(409).send({ success: false, error: 'This post already went out, so it can no longer be cancelled.' })
+        : reply.status(404).send({ success: false, error: 'That post no longer exists.' });
+    }
+    await logAudit('POST_CANCELLED', 'PublishPost', postId, {}, ctx.workspaceId, ctx.userId);
+    return { success: true, data: await prisma.publishPost.findUniqueOrThrow({ where: { id: postId } }) };
+  });
+
+  // Posts placed on a calendar: when they went out, or when they are set to go out.
+  app.get('/api/v1/calendar', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const parsed = CalendarQuerySchema.safeParse(request.query);
+    if (!parsed.success) return reply.status(400).send({ success: false, error: parsed.error.flatten() });
+    const from = new Date(parsed.data.from);
+    const to = new Date(parsed.data.to);
+    let creatorIds: string[] | undefined;
+    if (parsed.data.campaignId) {
+      const campaign = await prisma.campaign.findFirst({
+        where: { id: parsed.data.campaignId, workspaceId: ctx.workspaceId }, select: { creators: { select: { creatorId: true } } },
+      });
+      if (!campaign) return reply.status(404).send({ success: false, error: 'That campaign no longer exists.' });
+      creatorIds = campaign.creators.map((c) => c.creatorId);
+    }
+    const posts = await prisma.publishPost.findMany({
+      where: {
+        workspaceId: ctx.workspaceId,
+        ...(parsed.data.accountId ? { socialAccountId: parsed.data.accountId } : {}),
+        ...(creatorIds ? { clipJob: { creatorId: { in: creatorIds } } } : {}),
+        status: { not: 'CANCELLED' },
+        OR: [
+          { publishedAt: { gte: from, lt: to } },
+          { publishedAt: null, scheduledFor: { gte: from, lt: to } },
+        ],
+      },
+      include: {
+        clipJob: { select: { id: true, title: true, durationSec: true, thumbnailKey: true, outputFormat: true, approvalStatus: true, creator: { select: { displayName: true } } } },
+        socialAccount: { select: { id: true, platform: true, accountName: true, accountHandle: true, avatarUrl: true } },
+      },
+      orderBy: [{ scheduledFor: 'asc' }, { publishedAt: 'asc' }],
+      take: 1000,
+    });
+    const storage = getS3StorageConfig(true);
+    return {
+      success: true,
+      data: posts.map((p) => ({
+        id: p.id, status: p.status, platform: p.platform, captionText: p.captionText, errorMessage: p.errorMessage,
+        at: (p.publishedAt ?? p.scheduledFor)!.toISOString(), scheduledFor: p.scheduledFor, publishedAt: p.publishedAt,
+        // A post waiting on YouTube or Facebook can still be moved (the platform moves it) or cancelled.
+        editable: (EDITABLE.includes(p.status) && !p.externalPostId) || Boolean(schedulingPlatform(p)),
+        onYouTube: schedulingPlatform(p) === 'YouTube',
+        heldBy: schedulingPlatform(p),
+        clip: {
+          id: p.clipJob.id, title: p.clipJob.title, durationSec: p.clipJob.durationSec, approvalStatus: p.clipJob.approvalStatus,
+          creatorName: p.clipJob.creator.displayName, outputFormat: p.clipJob.outputFormat,
+          thumbnailUrl: storage && p.clipJob.thumbnailKey
+            ? createPresignedS3Url({ config: storage, method: 'GET', objectKey: p.clipJob.thumbnailKey, expiresSec: 3600 }) : null,
+        },
+        account: p.socialAccount,
+      })),
+    };
+  });
+
+  // ============================================================================
+  // Pipeline Status & Post Analytics
+  // ============================================================================
+
+  /** What the clipping engine is doing right now, from "found on the channel" to "ready for review". */
+  app.get('/api/v1/pipeline/status', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    return { success: true, data: await getPipelineStatus(prisma, ctx.workspaceId) };
+  });
+
+  /** How fast each step went over the last 30 days: recording found to first clip, ready to approved, approved to posted. */
+  app.get('/api/v1/pipeline/speed', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    return { success: true, data: await pipelineSpeed(prisma, ctx.workspaceId) };
+  });
+
+  /** For each clip (`ids`, up to 50): every account it posts to, whether it can post there and why not. */
+  app.get('/api/v1/clips/destinations', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const { ids } = request.query as { ids?: string };
+    const clipIds = (ids ?? '').split(',').map((id) => id.trim()).filter((id) => /^[\w-]{1,64}$/.test(id));
+    return { success: true, data: clipIds.length ? await clipDestinations(prisma, ctx.workspaceId, clipIds) : [] };
+  });
+
+  /** Outcome of recordings that just finished: clips ready for review, or why none were made. */
+  app.get('/api/v1/pipeline/outcomes', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const { ids } = request.query as { ids?: string };
+    const videoIds = (ids ?? '').split(',').map((id) => id.trim()).filter((id) => /^[\w-]{1,64}$/.test(id));
+    return { success: true, data: videoIds.length ? await getPipelineOutcomes(prisma, ctx.workspaceId, videoIds) : [] };
+  });
+
+  // Dashboard refresh: only posts not checked in the last six hours are fetched from their platforms.
+  // Real posts only ever show platform numbers; sandbox posts keep simulated demo data.
+  app.post('/api/v1/analytics/sync-metrics', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'MEMBER');
+    if (!ctx) return;
+    const result = await refreshStaleMetrics(prisma, ctx.workspaceId);
+    return { success: true, data: { syncedCount: result.refreshed, outcomes: result.outcomes } };
+  });
+
+  // Filters come from the query string: from/to (UTC days), platform, campaignId, creatorId, accountId.
+  const analyticsQuery = (request: { query: unknown }) => {
+    const raw = Object.fromEntries(Object.entries((request.query ?? {}) as Record<string, string>).filter(([, value]) => value !== ''));
+    return AnalyticsQuerySchema.safeParse(raw);
+  };
+  const badFilter = (error: { issues: { message: string }[] }) =>
+    ({ success: false, error: error.issues[0]?.message ?? 'Check the filters and try again.' });
+
+  app.get('/api/v1/analytics', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const query = analyticsQuery(request);
+    if (!query.success) return reply.status(400).send(badFilter(query.error));
+    return { success: true, data: await buildAnalytics(prisma, ctx.workspaceId, query.data) };
+  });
+
+  app.get('/api/v1/analytics/export', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const query = analyticsQuery(request);
+    if (!query.success) return reply.status(400).send(badFilter(query.error));
+    const csv = await analyticsCsv(prisma, ctx.workspaceId, query.data);
+    const stamp = new Date().toISOString().slice(0, 10);
+    return reply
+      .header('Content-Type', 'text/csv; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="clip-network-analytics-${stamp}.csv"`)
+      .send(csv);
+  });
+}

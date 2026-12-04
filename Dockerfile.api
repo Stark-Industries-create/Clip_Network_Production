@@ -1,0 +1,185 @@
+FROM node:22-bookworm-slim AS base
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates openssl \
+ && rm -rf /var/lib/apt/lists/* \
+ && corepack enable && corepack prepare pnpm@9.15.0 --activate
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/clip-engine/package.json packages/clip-engine/
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS builder
+ARG PRISMA_SCHEMA=prisma/schema.prisma
+COPY packages ./packages
+COPY apps/api ./apps/api
+RUN pnpm --filter @clip-network/shared build \
+ && pnpm --filter @clip-network/clip-engine build \
+ && pnpm --filter @clip-network/api exec prisma generate --schema=${PRISMA_SCHEMA} \
+ && pnpm --filter @clip-network/api exec tsc -p tsconfig.json \
+ && mkdir -p /out \
+ && tar --exclude=node_modules --exclude=src --exclude=__tests__ --exclude=tsconfig.json --exclude='*.tsbuildinfo' \
+      -cf - packages apps/api | tar -xf - -C /out
+
+# Production dependencies only (no TypeScript, tsx, vitest or the web app's packages), plus the built
+# output, the Prisma schemas and migrations and the Python helper scripts from the builder.
+FROM base AS prod-deps
+ARG PRISMA_SCHEMA=prisma/schema.prisma
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/clip-engine/package.json packages/clip-engine/
+COPY apps/api/package.json apps/api/
+COPY apps/web/package.json apps/web/
+RUN pnpm install --prod --frozen-lockfile --filter "@clip-network/api..."
+COPY --from=builder /out/ ./
+# The Prisma CLI is a devDependency of the API but the container runs `prisma migrate deploy` on start.
+# pnpm still installs it next to @prisma/client (its optional peer), so link it where the start command
+# expects it, falling back to a pinned install of the same version. Then generate the client for the
+# chosen schema (Postgres in production) into this production tree.
+RUN set -eu; cd apps/api; \
+    client_dir="$(readlink -f node_modules/@prisma/client)"; \
+    prisma_dir="$(dirname "$(dirname "$client_dir")")/prisma"; \
+    if [ ! -f "$prisma_dir/build/index.js" ]; then \
+      version="$(node -p "require('./node_modules/@prisma/client/package.json').version")"; \
+      npm install --prefix /app/.prisma-cli --no-audit --no-fund --omit=dev "prisma@$version"; \
+      prisma_dir=/app/.prisma-cli/node_modules/prisma; \
+    fi; \
+    ln -sfn "$prisma_dir" node_modules/prisma; \
+    node node_modules/prisma/build/index.js generate --schema="${PRISMA_SCHEMA}"; \
+    rm -rf /root/.cache /root/.npm
+
+FROM node:22-bookworm-slim AS runner
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg openssl fonts-dejavu-core fonts-noto-core wget \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --system app && useradd --system --gid app app
+WORKDIR /app
+ENV NODE_ENV=production
+ENV PORT=4100
+COPY --chown=app:app --from=prod-deps /app ./
+RUN mkdir -p /app/apps/api/data && chown app:app /app/apps/api/data
+USER app
+EXPOSE 4100
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://localhost:4100/api/health || exit 1
+CMD ["node", "apps/api/dist/index.js"]
+
+FROM debian:bookworm-slim AS whisper
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN curl --fail --silent --show-error --location https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.3 \
+ | tar -xz --strip-components=1 \
+ && cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
+ && cmake --build out --config Release --target whisper-cli --parallel 2
+
+# Colour emoji for stickers (Twemoji, see THIRD_PARTY_NOTICES.md), in their own stage: the worker draws them
+# into renders and the API serves the same files to the editor's preview.
+FROM runner AS clip-emoji
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+ARG TWEMOJI=https://cdn.jsdelivr.net/gh/jdecked/twemoji@17.0.3/assets/svg
+RUN mkdir -p /opt/clip-emoji /tmp/clip-emoji \
+ && for code in 1f525 1f4b0 2764 1f3c6 26a1 2600 1f602 1f631 1f92f 1f480 1f440 1f4af 1f680 1f389 1f914 2705; do curl -fsSL --retry 3 -o "/tmp/clip-emoji/$code.svg" "$TWEMOJI/$code.svg"; done \
+ && echo '4fa646a4dbc10513ddeb70561789483638faf456e15186f4eb7291c5c455cbb6  /tmp/clip-emoji/1f525.svg' | sha256sum -c - \
+ && echo '100ecea07468a02c810a78e200b9e7e874d508e859d3106aa19260bebc46c88b  /tmp/clip-emoji/1f4b0.svg' | sha256sum -c - \
+ && echo '09a743ee0c32ca57c9be64b13b29c396310d1dd309cb4d7d3be722e47db95f27  /tmp/clip-emoji/2764.svg' | sha256sum -c - \
+ && echo '7510cc92013c2cd6c8271e3435539d9870044945e4a50151a50b18e61ee4ba83  /tmp/clip-emoji/1f3c6.svg' | sha256sum -c - \
+ && echo 'd3a6d0c18f6887f771aa3cd51db375e7a9588e1af63801cc100cd9bcc5bccaac  /tmp/clip-emoji/26a1.svg' | sha256sum -c - \
+ && echo '8f08ac47cae81db8f28d8845c09d0dade8c42d152449a0e11de302e6b2f17661  /tmp/clip-emoji/2600.svg' | sha256sum -c - \
+ && echo '1752c287f6fbbb65e1c982399584bbc9b1e0c46f0dc181cda9b8028dc60c4c01  /tmp/clip-emoji/1f602.svg' | sha256sum -c - \
+ && echo 'c050671286ff22d29215d2ecf081a85337b164bdc007e6d342b47f39ef11a339  /tmp/clip-emoji/1f631.svg' | sha256sum -c - \
+ && echo 'a78d1df06565c8669b4b38e7e2e6e137e3efe80196d48f6f2d4e29e903967a8f  /tmp/clip-emoji/1f92f.svg' | sha256sum -c - \
+ && echo '5b60b847389fd7e41afd366c679320a8eb234ea95333e2d803230d93205aee52  /tmp/clip-emoji/1f480.svg' | sha256sum -c - \
+ && echo 'd3256511e2a292691206b9899f7dffb667362f9eb15153bbf1ca275f1fd5c31b  /tmp/clip-emoji/1f440.svg' | sha256sum -c - \
+ && echo 'a54c7a6df9d88bbd31edebbd5281e7152c6374fdabbf3f67185210cb3dd7eada  /tmp/clip-emoji/1f4af.svg' | sha256sum -c - \
+ && echo '3892ef66f49ce43d49c8719e9277da0e0e821059f0cc239a549f6629cc12b3cf  /tmp/clip-emoji/1f680.svg' | sha256sum -c - \
+ && echo '194de9942601b9a42cc9ea79663aaca170816cfc07cbe8b2a568852427fa7088  /tmp/clip-emoji/1f389.svg' | sha256sum -c - \
+ && echo '3a19c77ff33f8ea325055b8563e7415ffd2ae37f0bb50a12898801613037721e  /tmp/clip-emoji/1f914.svg' | sha256sum -c - \
+ && echo '1f026beb67630abcdbc341651b1c17591aa76261296a9fb118793765964eb4e9  /tmp/clip-emoji/2705.svg' | sha256sum -c - \
+ && for code in 1f525 1f4b0 2764 1f3c6 26a1 2600 1f602 1f631 1f92f 1f480 1f440 1f4af 1f680 1f389 1f914 2705; do ffmpeg -v error -y -width 180 -height 180 -i "/tmp/clip-emoji/$code.svg" "/opt/clip-emoji/$code.png"; done \
+ && rm -rf /tmp/clip-emoji
+COPY THIRD_PARTY_NOTICES.md /opt/clip-emoji/THIRD_PARTY_NOTICES.md
+
+FROM runner AS inference
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends curl python3 python3-venv \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/clip-python \
+ && /opt/clip-python/bin/pip install --no-cache-dir 'yt-dlp[default]==2026.10.26' 'opencv-python-headless==4.14.0.94'
+COPY --from=whisper /build/out/bin/whisper-cli /usr/local/bin/whisper-cli
+RUN mkdir -p /opt/clip-models \
+ && curl -fsSL --retry 3 -o /opt/clip-models/base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin \
+ && curl -fsSL --retry 3 -o /opt/clip-models/base-q8_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q8_0.bin \
+ && curl -fsSL --retry 3 -o /opt/clip-models/yunet.onnx https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx \
+ && curl -fsSL --retry 3 -o /opt/clip-models/vad.bin https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin \
+ && echo '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  /opt/clip-models/base.bin' | sha256sum -c - \
+ && echo 'c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9  /opt/clip-models/base-q8_0.bin' | sha256sum -c - \
+ && echo '8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4  /opt/clip-models/yunet.onnx' | sha256sum -c - \
+ && echo '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  /opt/clip-models/vad.bin' | sha256sum -c -
+# Bundled media (see THIRD_PARTY_NOTICES.md): Twemoji colour emoji (CC-BY 4.0) as 180 px stickers, and three
+# Kenney sound effects (CC0). Every file is pinned by SHA-256; a changed file fails the build.
+ARG KENNEY=https://raw.githubusercontent.com/ETdoFresh/kenney.nl/45df48c4d45f8716216b1a9e22df0b69cd9f5932
+RUN mkdir -p /opt/clip-sfx \
+ && curl -fsSL --retry 3 -o /opt/clip-sfx/POP.ogg "$KENNEY/kenney_interfacesounds/Audio/drop_002.ogg" \
+ && curl -fsSL --retry 3 -o /opt/clip-sfx/BOOM.ogg "$KENNEY/kenney_impactsounds/Audio/impactPunch_heavy_000.ogg" \
+ && curl -fsSL --retry 3 -o /opt/clip-sfx/CHIME.ogg "$KENNEY/kenney_interfacesounds/Audio/confirmation_001.ogg" \
+ && echo '4ac4d1cef7e936965cbf795852ca2020300b9e2ba7daa59f2bf4f1f7bf416218  /opt/clip-sfx/POP.ogg' | sha256sum -c - \
+ && echo 'b33a8f14068aec24ec69ba85e5e87fdc41228975f6a1a3e44a6e7d6fc3d9f8d8  /opt/clip-sfx/BOOM.ogg' | sha256sum -c - \
+ && echo '063564703b6094d70718a3e787a55cc9141611e4ecd6b6637f8828f79b4a8c3a  /opt/clip-sfx/CHIME.ogg' | sha256sum -c -
+COPY THIRD_PARTY_NOTICES.md /opt/clip-sfx/THIRD_PARTY_NOTICES.md
+COPY --from=clip-emoji /opt/clip-emoji /opt/clip-emoji
+ENV CLIP_SFX_DIR=/opt/clip-sfx
+ENV CLIP_EMOJI_DIR=/opt/clip-emoji
+ENV YOUTUBE_SOURCE_PYTHON=/opt/clip-python/bin/python
+ENV YOUTUBE_WHISPER_CLI=/usr/local/bin/whisper-cli
+ENV YOUTUBE_WHISPER_VAD_MODEL=/opt/clip-models/vad.bin
+# Multilingual so Nepali and Hindi creators get transcripts; set each creator's spokenLanguage.
+ENV CLIP_FINAL_CAPTION_MODEL=/opt/clip-models/base.bin
+# The whole-recording scan uses base quantized to 8 bits: on 8 vCPU about 30 % faster on one process and 17 %
+# with every core busy, with the same words (PRODUCTION_DEPLOYMENT_GUIDE.md, "Speed knobs"). Clip captions and
+# exact edges keep base.bin with five beams.
+ENV WHISPER_SCAN_MODEL=/opt/clip-models/base-q8_0.bin
+ENV FACECAM_YUNET_MODEL=/opt/clip-models/yunet.onnx
+USER app
+
+# whisper.cpp with CUDA, for workers on a host with an NVIDIA GPU (the `worker-gpu` service). Built on Ubuntu
+# 22.04 (glibc 2.35), so the binary also runs on the Debian 12 runner (glibc 2.36).
+FROM nvidia/cuda:12.6.3-devel-ubuntu22.04 AS whisper-cuda
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake curl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+# CUDA_ARCHITECTURES: Turing (T4, RTX 20xx) through Ada (L4, RTX 40xx) and Hopper (H100). The driver stub lets
+# the linker resolve libcuda without a GPU in the build.
+RUN curl --fail --silent --show-error --location https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.8.3 \
+ | tar -xz --strip-components=1 \
+ && cmake -S . -B out -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90" -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
+      -DCMAKE_EXE_LINKER_FLAGS="-L/usr/local/cuda/lib64/stubs" \
+ && cmake --build out --config Release --target whisper-cli --parallel 4 \
+ && mkdir -p /cuda-libs \
+ && cp -L /usr/local/cuda/lib64/libcudart.so.12 /usr/local/cuda/lib64/libcublas.so.12 /usr/local/cuda/lib64/libcublasLt.so.12 /cuda-libs/
+
+# The worker image with whisper on the GPU. The NVIDIA container runtime adds the driver (libcuda) at start.
+FROM inference AS inference-gpu
+COPY --from=whisper-cuda /build/out/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=whisper-cuda /cuda-libs /opt/cuda-libs
+ENV LD_LIBRARY_PATH=/opt/cuda-libs
+ENV WHISPER_GPU=1
+ENV NVIDIA_VISIBLE_DEVICES=all
+# The same GPU encodes the clips (NVENC; a failed hardware encode falls back to libx264).
+ENV CLIP_VIDEO_ENCODER=h264_nvenc
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+
+FROM runner AS api
+# A pasted replay is looked up (title, length, channel) while the person waits, so the API needs the same pinned
+# yt-dlp as the worker. Only yt-dlp: no models, no OpenCV.
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv  && rm -rf /var/lib/apt/lists/*  && python3 -m venv /opt/clip-python  && /opt/clip-python/bin/pip install --no-cache-dir 'yt-dlp[default]==2026.10.26'
+ENV YOUTUBE_SOURCE_PYTHON=/opt/clip-python/bin/python
+USER app
+# The same sticker images as the worker: captions leave emoji out as renders do, and the editor shows the stickers.
+COPY --from=clip-emoji /opt/clip-emoji /opt/clip-emoji
+ENV CLIP_EMOJI_DIR=/opt/clip-emoji

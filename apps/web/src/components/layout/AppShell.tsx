@@ -1,0 +1,199 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import { Menu, X } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { PipelineIndicator } from '@/components/PipelineStatus';
+import { NotificationBell } from '@/components/NotificationBell';
+import { HeaderQuota } from '@/components/layout/HeaderQuota';
+import { SidebarDrawer, SidebarRail } from '@/components/layout/AppSidebar';
+import { useAuth } from '@/components/providers/AuthProvider';
+import { PosterTitle } from '@/components/brand/Poster';
+
+export type BreadcrumbStep = { label: string; href?: string };
+
+interface AppShellProps {
+  title: string;
+  subtitle?: string;
+  /** Where the page sits, shown before the title on sm and up: a plain section name, or linked steps like Recordings / this recording. */
+  breadcrumb?: string | BreadcrumbStep[];
+  actions?: React.ReactNode;
+  requireSuperAdmin?: boolean;
+  children: React.ReactNode;
+}
+
+export function AppShell({
+  title,
+  subtitle,
+  breadcrumb,
+  actions,
+  requireSuperAdmin = false,
+  children,
+}: AppShellProps) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const { booting, user, workspace } = useAuth();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  // The big poster title sits at the top of the page; once it has scrolled under the header, a small copy shows there.
+  const [masthead, setMasthead] = useState<HTMLDivElement | null>(null);
+  const [titleInHeader, setTitleInHeader] = useState(false);
+
+  useEffect(() => {
+    if (!masthead || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(([entry]) => setTitleInHeader(!entry.isIntersecting), { rootMargin: '-56px 0px 0px 0px' });
+    observer.observe(masthead);
+    return () => observer.disconnect();
+  }, [masthead]);
+
+  // Calmer colours while signed in (see `app-calm` in globals.css); public pages keep the full neon look.
+  useEffect(() => {
+    document.documentElement.classList.add('app-calm');
+    return () => document.documentElement.classList.remove('app-calm');
+  }, []);
+
+  // A new page closes the phone drawer.
+  useEffect(() => setDrawerOpen(false), [pathname]);
+
+  useEffect(() => {
+    document.title = `${title} · Clip Network`;
+  }, [title]);
+
+  useEffect(() => {
+    if (booting) return;
+    if (!user || !workspace) {
+      router.replace('/login');
+      return;
+    }
+    // A plan picked before sign-up checks out first; everything else waits for the first run.
+    if (!user.onboardingCompleted && pathname !== '/onboarding' && pathname !== '/settings/billing') {
+      router.replace('/onboarding');
+      return;
+    }
+    if (requireSuperAdmin && user.systemRole !== 'SUPER_ADMIN') {
+      router.replace('/dashboard');
+    }
+  }, [booting, user, workspace, pathname, requireSuperAdmin, router]);
+
+  if (booting || !user || !workspace) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex items-center justify-center">
+        <span className="text-xs text-muted-foreground">Loading workspace...</span>
+      </div>
+    );
+  }
+
+  if (requireSuperAdmin && user.systemRole !== 'SUPER_ADMIN') {
+    return null;
+  }
+
+  // Older pages pass one section name like "SETTINGS"; the header reads it in sentence case.
+  // Detail pages pass linked steps, shown as written.
+  const crumbs: BreadcrumbStep[] = typeof breadcrumb === 'string'
+    ? [{ label: breadcrumb.charAt(0).toUpperCase() + breadcrumb.slice(1).toLowerCase() }]
+    : breadcrumb ?? [];
+
+  return (
+    <div className="min-h-screen bg-background text-foreground flex">
+      {/* React 19 hoists this into <head>; it outlives Next's site-wide default title on navigation. */}
+      <title>{`${title} · Clip Network`}</title>
+      <SidebarRail />
+      <SidebarDrawer open={drawerOpen} onClose={closeDrawer} />
+
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        <header className="sticky top-0 z-30 border-b border-border bg-background/85 backdrop-blur-md">
+          {/* One row on every screen: menu, title, quota and alerts. On phones the page's own actions sit in a row below. */}
+          <div className="flex h-14 items-center justify-between gap-2 px-4 sm:gap-4 sm:px-8">
+            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="lg:hidden shrink-0"
+                onClick={() => setDrawerOpen((o) => !o)}
+                aria-label="Toggle navigation"
+                aria-expanded={drawerOpen}
+              >
+                {drawerOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+              </Button>
+              <div className="min-w-0">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {crumbs.length > 0 && (
+                    <nav aria-label="Breadcrumb" className="hidden min-w-0 shrink items-center gap-1.5 sm:flex">
+                      {crumbs.map((step, index) => (
+                        <React.Fragment key={`${step.label}-${index}`}>
+                          {step.href ? (
+                            <Link
+                              href={step.href}
+                              className="max-w-40 truncate rounded text-sm text-muted-foreground outline-none transition-all duration-150 ease-out motion-reduce:transition-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                            >
+                              {step.label}
+                            </Link>
+                          ) : (
+                            <span className="max-w-40 truncate text-sm text-muted-foreground">{step.label}</span>
+                          )}
+                          {(index < crumbs.length - 1 || titleInHeader) && <span aria-hidden className="shrink-0 text-sm text-muted-foreground/60">/</span>}
+                        </React.Fragment>
+                      ))}
+                    </nav>
+                  )}
+                  <div
+                    aria-hidden="true"
+                    className={`truncate font-poster text-lg leading-tight transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none sm:text-xl ${titleInHeader ? 'opacity-100' : 'pointer-events-none translate-y-1 opacity-0'}`}
+                  >
+                    {title}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+              <HeaderQuota />
+              <PipelineIndicator />
+              <NotificationBell />
+              {actions && (
+                <div className="hidden items-center gap-2 sm:flex">
+                  <span aria-hidden className="mx-1 h-5 w-px bg-border" />
+                  {actions}
+                </div>
+              )}
+            </div>
+          </div>
+          {actions && <div className="flex flex-wrap items-center gap-2 px-4 pb-2.5 sm:hidden">{actions}</div>}
+        </header>
+
+        {workspace?.deletionScheduledAt && (
+          <div role="status" className="border-b border-destructive/40 bg-destructive/10 px-4 sm:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              This workspace will be deleted on{' '}
+              <strong>{new Date(workspace.deletionScheduledAt).toLocaleDateString(undefined, { day: 'numeric', month: 'long' })}</strong>.
+              Nothing new is made or posted until then.
+            </span>
+            <Link href="/settings/workspace" className="font-medium text-destructive hover:underline">Keep it →</Link>
+          </div>
+        )}
+        {!user.emailVerified && (
+          <div className="border-b border-border bg-secondary/50 px-4 sm:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-muted-foreground">
+              Your email <strong className="text-foreground">{user.email}</strong> is not verified yet.
+            </span>
+            <Link href="/verify-email" className="font-medium text-primary hover:underline">
+              Verify email →
+            </Link>
+          </div>
+        )}
+
+        <main className="flex-1 px-4 sm:px-8 py-6 max-w-[1360px] w-full mx-auto">
+          <div className="mb-6 space-y-1.5">
+            <div ref={setMasthead}>
+              <PosterTitle text={title} className="line-clamp-2 text-[26px] sm:text-[30px]" />
+            </div>
+            {subtitle && <p className="max-w-2xl text-sm leading-relaxed text-muted-foreground">{subtitle}</p>}
+          </div>
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}

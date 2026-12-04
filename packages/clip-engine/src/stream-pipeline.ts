@@ -1,0 +1,382 @@
+import fs from 'node:fs';
+import { availableParallelism } from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+import type { CaptionStyleId, LayoutMode, SfxPresetId } from '@clip-network/shared';
+import { buildAutoSfxCuesForCuts, buildSfxMixFilterGraph, type SfxCue } from './sfx-engine.js';
+import { buildWordSyncedAss, type TimedSpeechCue } from './caption-engine.js';
+import { coverFilter, facecamSplitFilterParts, landscapeFilterParts, pipFilterParts, speakerTrackingFilterParts, twoSpeakerFilterParts } from './layouts.js';
+import { isLandscape, VERTICAL_FRAME, type FrameSize } from './frame.js';
+
+export interface RenderVerticalClipOptions {
+  sourceVideoPath: string;
+  outputMp4Path: string;
+  segments: ReadonlyArray<{ startSec: number; endSec: number }>;
+  cues: readonly TimedSpeechCue[];
+  assScript?: string;
+  layout: LayoutMode;
+  /** Size of the finished picture (1080x1920 when absent). On a landscape frame the layout is the recording's own framing. */
+  frame?: FrameSize | undefined;
+  captionStyle: CaptionStyleId;
+  enableSfx: boolean;
+  sfxCues?: readonly SfxCue[] | undefined;
+  speakerShots?: readonly { start: number; end: number; center: number }[];
+  facecamCrop?: { x: number; y: number; width: number; height: number } | undefined;
+  /** Horizontal centres (0-1) of the two faces for the two-speaker split, left to right. */
+  speakerFaces?: readonly number[] | undefined;
+  /** Editing style: colour and zoom filters on the framed picture, before captions are drawn. */
+  videoFilter?: string | null | undefined;
+  /** Editing style: denoise, EQ and compression on the dialogue, before effects and loudness. */
+  voiceFilter?: string | null | undefined;
+  /** Part of the source picture to use (fractions of width and height), applied before the layout. */
+  crop?: { x: number; y: number; width: number; height: number } | null | undefined;
+  /** Transition at every join between segments (`xfade` name and overlap); straight cuts when absent. */
+  transition?: { xfade: string; durationSec: number } | null | undefined;
+  /** Music bed: a file in the output folder, its level in dB and whether it gets quieter under speech. */
+  music?: { file: string; volumeDb: number; duck: boolean } | null | undefined;
+  /** Recorded sound effects (files in the output folder) used instead of the built-in synthesized ones. */
+  sfxSamples?: Partial<Record<SfxPresetId, string>> | undefined;
+  /** Cutaway shots (files in the output folder) drawn full-frame over the picture, on the finished timeline. */
+  brolls?: readonly { file: string; atSec: number; durationSec: number }[] | undefined;
+  /** An extra ASS file in the output folder (template graphics), drawn above the captions. */
+  overlayAssFile?: string | null | undefined;
+  /** A bar that fills from left to right over the finished clip, drawn on top of everything. */
+  progressBar?: { position: 'TOP' | 'BOTTOM'; color: string; durationSec: number } | null | undefined;
+  /** Images (files in the output folder) that pop up over the captions for a moment, such as colour emoji. */
+  stickers?: readonly StickerOverlay[] | undefined;
+  /**
+   * Make one still frame instead of the video: the picture at `atSec` on the finished timeline, written as a
+   * JPEG to `file` (in the output folder). The filter graph is the video's own, so the frame is the export's
+   * picture before compression. Sound is built and discarded.
+   */
+  still?: { atSec: number; file: string } | undefined;
+}
+
+export interface StickerOverlay { file: string; atSec: number; durationSec: number; x: number; y: number; sizePx: number }
+
+/**
+ * Stickers drawn for their moment, each sliding up 40 px over its first 0.15 s so it pops in. The image is
+ * a single frame; `eof_action=repeat` keeps it on screen for the whole moment.
+ */
+export function stickerFilterParts(input: string, output: string, stickers: readonly StickerOverlay[]) {
+  if (!stickers.length) return [`[${input}]null[${output}]`];
+  const parts: string[] = [];
+  let current = input;
+  stickers.forEach((sticker, idx) => {
+    const at = Math.max(0, sticker.atSec).toFixed(3);
+    const until = (Math.max(0, sticker.atSec) + sticker.durationSec).toFixed(3);
+    const size = Math.round(sticker.sizePx);
+    const next = idx === stickers.length - 1 ? output : `vst${idx}`;
+    parts.push(`movie=${safeFile(sticker.file)},scale=${size}:${size},format=rgba[sticker${idx}]`);
+    parts.push(`[${current}][sticker${idx}]overlay=x=${Math.round(sticker.x)}:y=${Math.round(sticker.y)}+40*max(0\\,1-(t-${at})/0.15):` +
+      `enable='between(t,${at},${until})':eof_action=repeat[${next}]`);
+    current = next;
+  });
+  return parts;
+}
+
+/** Bar height in pixels (the same on every frame). */
+const PROGRESS_BAR_PX = 12;
+
+/**
+ * A filled bar sliding in from the left as the clip plays. `overlay` evaluates its position every frame;
+ * `drawbox` on FFmpeg 5.1 (the production image) does not re-evaluate its width, so it cannot grow.
+ */
+export function progressBarFilterParts(input: string, output: string, bar: { position: 'TOP' | 'BOTTOM'; color: string; durationSec: number },
+  frame: FrameSize = VERTICAL_FRAME) {
+  if (!/^#[0-9a-fA-F]{6}$/.test(bar.color)) throw new Error('Progress bar colour must be #RRGGBB');
+  const seconds = Math.max(0.1, bar.durationSec).toFixed(3);
+  const y = bar.position === 'TOP' ? 0 : frame.height - PROGRESS_BAR_PX;
+  return [
+    `color=c=0x${bar.color.slice(1)}:s=${frame.width}x${PROGRESS_BAR_PX}:r=30,format=yuva420p,colorchannelmixer=aa=0.95[pbar]`,
+    `[${input}][pbar]overlay=x=-W+W*t/${seconds}:y=${y}:shortest=1[${output}]`,
+  ];
+}
+
+/** Files referenced inside the filter graph must be plain names in the output folder. */
+function safeFile(name: string) {
+  if (!/^[\w.-]{1,80}$/.test(name) || name.startsWith('.')) throw new Error('Unsafe media file name for the render');
+  return name;
+}
+
+const STEREO = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo';
+
+/** A still is made from this much picture before its moment, so filters that need a run-up have one. */
+const STILL_RUN_UP_SEC = 1;
+
+/**
+ * The parts of the source a still at `atSec` (finished timeline) needs: parts that end before the run-up are
+ * left out, the first part kept starts at the run-up (with a transition, the whole part, as its join needs it),
+ * and the input is opened just before it. Times of the kept parts are relative to the opened input.
+ */
+export function stillSegments(all: ReadonlyArray<{ startSec: number; endSec: number }>, atSec: number, blendSec: number) {
+  const from = Math.max(0, atSec - STILL_RUN_UP_SEC);
+  let finished = 0;
+  let first = all.length - 1;
+  let startPtsSec = 0;
+  for (const [idx, seg] of all.entries()) {
+    const length = Math.max(0.1, seg.endSec - seg.startSec);
+    // With a transition the next part starts `blendSec` before this one ends.
+    if (finished + length + blendSec > from || idx === all.length - 1) {
+      first = idx;
+      startPtsSec = blendSec > 0 ? finished : Math.max(finished, from);
+      break;
+    }
+    finished += length - blendSec;
+  }
+  const kept = all.slice(first).map((seg) => ({ ...seg }));
+  kept[0]!.startSec = Math.min(kept[0]!.endSec - 0.05, kept[0]!.startSec + (startPtsSec - finished));
+  const inputSeekSec = Math.max(0, Math.min(...kept.map((seg) => seg.startSec)) - STILL_RUN_UP_SEC);
+  return {
+    segments: kept.map((seg) => ({ startSec: seg.startSec - inputSeekSec, endSec: seg.endSec - inputSeekSec })),
+    inputSeekSec,
+    startPtsSec,
+  };
+}
+
+export interface RenderedClipMetadata {
+  outputMp4Path: string;
+  durationSec: number;
+  sizeBytes: number;
+  sfxAppliedCount: number;
+  captionCueCount: number;
+}
+
+/**
+ * Video encoder arguments for the final render. `CLIP_VIDEO_ENCODER`: libx264 (default), h264_nvenc (NVIDIA)
+ * or h264_qsv (Intel Quick Sync); a hardware encode that fails falls back to libx264. `CLIP_X264_PRESET`
+ * (ultrafast..medium, default veryfast: about half the time of fast at the same CRF, slightly larger files)
+ * and `CLIP_FFMPEG_THREADS` (encoder threads; default all cores) tune the CPU encoder.
+ */
+export function videoEncoderArgs(encoder = process.env['CLIP_VIDEO_ENCODER']?.trim() || 'libx264') {
+  if (encoder === 'h264_nvenc') return ['-c:v', 'h264_nvenc', '-preset', 'p4', '-rc', 'vbr', '-cq', '21', '-b:v', '0', '-pix_fmt', 'yuv420p'];
+  if (encoder === 'h264_qsv') return ['-c:v', 'h264_qsv', '-preset', 'faster', '-global_quality', '21', '-pix_fmt', 'nv12'];
+  const wanted = process.env['CLIP_X264_PRESET']?.trim() ?? '';
+  const preset = /^(ultrafast|superfast|veryfast|faster|fast|medium)$/.test(wanted) ? wanted : 'veryfast';
+  const threads = encoderThreads();
+  return ['-c:v', 'libx264', '-preset', preset, '-crf', '20', '-pix_fmt', 'yuv420p', ...(threads ? ['-threads', String(threads)] : [])];
+}
+
+/**
+ * x264 threads per render: CLIP_FFMPEG_THREADS when set; otherwise, when the worker runs several tasks at once
+ * (WORKER_CONCURRENCY > 1), an equal share of the cores, so parallel renders and transcriptions do not fight
+ * over the CPU. Null (ffmpeg's own default: every core) for a single-task worker.
+ */
+export function encoderThreads(env: NodeJS.ProcessEnv = process.env, cores = availableParallelism()): number | null {
+  const configured = Number(env['CLIP_FFMPEG_THREADS']);
+  if (Number.isInteger(configured) && configured >= 1 && configured <= 64) return configured;
+  const concurrency = Number(env['WORKER_CONCURRENCY']);
+  if (!Number.isInteger(concurrency) || concurrency <= 1) return null;
+  return Math.max(2, Math.floor(cores / concurrency));
+}
+
+/**
+ * Renders a short (1080x1920 9:16 unless `frame` says otherwise) with zero added logos, word-synced ASS karaoke
+ * captions, optional split-screen facecam layout, procedural SFX, and -14 LUFS loudnorm.
+ */
+export async function renderVerticalShortWithSfx(
+  opts: RenderVerticalClipOptions,
+): Promise<RenderedClipMetadata> {
+  const outDir = path.dirname(opts.outputMp4Path);
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const assPath = opts.outputMp4Path.replace(/\.mp4$/i, '.ass');
+  const frame = opts.frame ?? VERTICAL_FRAME;
+  const assContent = opts.assScript ?? buildWordSyncedAss(opts.cues, opts.captionStyle, true, frame);
+  fs.writeFileSync(assPath, assContent, 'utf8');
+
+  const escapedAss = path.basename(assPath);
+  const filterParts: string[] = [];
+  const concatInputs: string[] = [];
+  const blend = opts.transition && opts.segments.length > 1 && opts.transition.durationSec > 0 ? opts.transition : null;
+  const { segments, inputSeekSec, startPtsSec } = opts.still
+    ? stillSegments(opts.segments, opts.still.atSec, blend?.durationSec ?? 0)
+    : { segments: opts.segments, inputSeekSec: 0, startPtsSec: 0 };
+
+  // Preserve a delayed audio track on the same timeline as the video and caption cues.
+  const audioSegments = segments.map((_, idx) => `[audio${idx}]`).join('');
+  filterParts.push(
+    segments.length === 1
+      ? '[0:a]aresample=async=1:first_pts=0[audio0]'
+      : `[0:a]aresample=async=1:first_pts=0,asplit=${segments.length}${audioSegments}`,
+  );
+  // One video stream split per segment, like the audio, so each part can be trimmed on its own.
+  const videoSegments = segments.map((_, idx) => `[vsrc${idx}]`).join('');
+  filterParts.push(segments.length === 1 ? '[0:v]null[vsrc0]' : `[0:v]split=${segments.length}${videoSegments}`);
+  segments.forEach((seg, idx) => {
+    // Short fades at each cut: a cut through room tone or a breath otherwise starts with a click,
+    // which makes the first frames feel abrupt. They sit inside the lead-in and tail pauses.
+    const length = Math.max(0.1, seg.endSec - seg.startSec);
+    // Kept short: a quiet first word can begin well under 0.1 s into the clip.
+    const fadeIn = Math.min(0.05, length / 4);
+    const fadeOut = Math.min(blend ? 0.05 : 0.2, length / 4);
+    // xfade needs every input at the same frame rate, format and time base.
+    // 30 fps straight after the cut: a 60 fps recording otherwise goes through every scale and overlay at 60.
+    filterParts.push(`[vsrc${idx}]trim=start=${seg.startSec}:end=${seg.endSec},setpts=PTS-STARTPTS,fps=30${blend ? ',format=yuv420p,settb=AVTB' : ''}[v${idx}]`);
+    filterParts.push(`[audio${idx}]atrim=start=${seg.startSec}:end=${seg.endSec},asetpts=PTS-STARTPTS,` +
+      `afade=t=in:st=0:d=${fadeIn},afade=t=out:st=${(length - fadeOut).toFixed(3)}:d=${fadeOut}[a${idx}]`);
+    concatInputs.push(`[v${idx}][a${idx}]`);
+  });
+
+  if (blend && segments.length > 1) {
+    // Each join overlaps the parts by the transition's length; offsets are on the finished timeline.
+    let videoLabel = 'v0';
+    let audioLabel = 'a0';
+    let offset = 0;
+    segments.forEach((seg, idx) => {
+      if (idx === 0) { offset = seg.endSec - seg.startSec - blend.durationSec; return; }
+      const last = idx === segments.length - 1;
+      const nextVideo = last ? 'vjoin' : `vx${idx}`;
+      const nextAudio = last ? 'ac' : `ax${idx}`;
+      filterParts.push(`[${videoLabel}][v${idx}]xfade=transition=${blend.xfade}:duration=${blend.durationSec}:offset=${offset.toFixed(3)}[${nextVideo}]`);
+      filterParts.push(`[${audioLabel}][a${idx}]acrossfade=d=${blend.durationSec}:c1=tri:c2=tri[${nextAudio}]`);
+      videoLabel = nextVideo;
+      audioLabel = nextAudio;
+      offset += seg.endSec - seg.startSec - blend.durationSec;
+    });
+  } else {
+    filterParts.push(`${concatInputs.join('')}concat=n=${segments.length}:v=1:a=1[vjoin][ac]`);
+  }
+  // A still starts part-way into the clip: the joined picture is moved back to its place on the finished timeline.
+  const joined = startPtsSec > 0 ? 'vjoinat' : 'vjoin';
+  if (startPtsSec > 0) filterParts.push(`[vjoin]setpts=PTS+${startPtsSec.toFixed(3)}/TB[vjoinat]`);
+  const crop = opts.crop;
+  filterParts.push(crop
+    ? `[${joined}]crop=trunc(iw*${crop.width.toFixed(4)}/2)*2:trunc(ih*${crop.height.toFixed(4)}/2)*2:trunc(iw*${crop.x.toFixed(4)}):trunc(ih*${crop.y.toFixed(4)}),setsar=1[vc]`
+    : `[${joined}]null[vc]`);
+
+  if (isLandscape(frame)) {
+    // A landscape frame keeps the recording's own framing: no crop to a face, no split.
+    filterParts.push(...landscapeFilterParts('vc', 'vframed', frame));
+  } else if (opts.layout === 'SPLIT_FACECAM_BOTTOM' && opts.facecamCrop) {
+    filterParts.push(...facecamSplitFilterParts('vc', opts.facecamCrop, 'vframed', frame));
+  } else if (opts.layout === 'PIP_FACECAM' && opts.facecamCrop) {
+    filterParts.push(...pipFilterParts('vc', opts.facecamCrop, 'vframed', frame));
+  } else if (opts.layout === 'TWO_SPEAKER_SPLIT' && opts.speakerFaces && opts.speakerFaces.length >= 2) {
+    filterParts.push(...twoSpeakerFilterParts('vc', [opts.speakerFaces[0]!, opts.speakerFaces[1]!], 'vframed', frame));
+  } else if (opts.layout !== 'CENTER_CROP_9_16' || opts.speakerShots) {
+    // Preserve the scene when the creator has no verified facecam crop or the faces were not found.
+    filterParts.push(...speakerTrackingFilterParts('vc', opts.speakerShots ?? [], 'vframed', frame));
+  } else {
+    filterParts.push(`[vc]${coverFilter(frame)},setsar=1[vframed]`);
+  }
+  // Cutaway shots cover the framed picture (so the grade applies to them too); the voice keeps playing.
+  let framed = 'vframed';
+  (opts.brolls ?? []).forEach((broll, idx) => {
+    const at = Math.max(0, broll.atSec).toFixed(3);
+    const until = (Math.max(0, broll.atSec) + broll.durationSec).toFixed(3);
+    filterParts.push(`movie=${safeFile(broll.file)},trim=duration=${broll.durationSec.toFixed(3)},setpts=PTS-STARTPTS+${at}/TB,` +
+      `${coverFilter(frame)},fps=30,format=yuv420p,setsar=1[broll${idx}]`);
+    filterParts.push(`[${framed}][broll${idx}]overlay=eof_action=pass:enable='between(t,${at},${until})'[vb${idx}]`);
+    framed = `vb${idx}`;
+  });
+  const overlay = opts.overlayAssFile ? `,ass='${safeFile(opts.overlayAssFile)}'` : '';
+  // Colour and zoom change the picture only: captions are drawn afterwards, so they stay sharp and in place.
+  const stickers = opts.stickers ?? [];
+  const captioned = stickers.length || opts.progressBar ? 'vcaptioned' : 'vout';
+  // zoompan (punch-ins) numbers its frames from zero, so a still that starts part-way in is put back in place.
+  const retime = startPtsSec > 0 && opts.videoFilter ? `,setpts=PTS-STARTPTS+${startPtsSec.toFixed(3)}/TB` : '';
+  filterParts.push(`[${framed}]fps=30${opts.videoFilter ? `,${opts.videoFilter},setsar=1${retime}` : ''},ass='${escapedAss}'${overlay}[${captioned}]`);
+  const stickered = stickers.length ? (opts.progressBar ? 'vstickered' : 'vout') : captioned;
+  if (stickers.length) filterParts.push(...stickerFilterParts(captioned, stickered, stickers));
+  if (opts.progressBar) filterParts.push(...progressBarFilterParts(stickered, 'vout', opts.progressBar, frame));
+  if (opts.voiceFilter) filterParts.push(`[ac]${opts.voiceFilter}[avoice]`);
+  let voice = opts.voiceFilter ? 'avoice' : 'ac';
+  if (opts.music) {
+    // Looped under the whole clip; with ducking it drops while someone speaks (sidechain on the voice).
+    filterParts.push(`amovie=${safeFile(opts.music.file)}:loop=0,aresample=48000,${STEREO},volume=${opts.music.volumeDb}dB[mus]`);
+    filterParts.push(`[${voice}]${STEREO},asplit=2[vmain][vkey]`);
+    filterParts.push(opts.music.duck
+      ? '[mus][vkey]sidechaincompress=threshold=0.02:ratio=12:attack=20:release=400[musbed]'
+      : '[mus]anull[musbed];[vkey]anullsink');
+    filterParts.push('[vmain][musbed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[amusic]');
+    voice = 'amusic';
+  }
+
+  const durations = opts.segments.map((s) => Math.max(0.1, s.endSec - s.startSec));
+  const overlapSec = blend ? blend.durationSec * (opts.segments.length - 1) : 0;
+  const cuesToMix = opts.enableSfx ? (opts.sfxCues ?? buildAutoSfxCuesForCuts(durations)) : [];
+  const sfxGraph = buildSfxMixFilterGraph({
+    cues: cuesToMix,
+    baseAudioLabel: voice,
+    outputLabel: 'aout',
+    samples: Object.fromEntries(Object.entries(opts.sfxSamples ?? {}).map(([preset, file]) => [preset, safeFile(file!)])),
+  });
+  filterParts.push(...sfxGraph.filterParts);
+
+  if (opts.still) {
+    // Only the parts around the frame are decoded; they keep their times on the finished timeline, so
+    // captions, zooms, cutaways and the progress bar reach the frame as in the video.
+    await run('ffmpeg', ['-y', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0',
+      ...(inputSeekSec > 0 ? ['-ss', inputSeekSec.toFixed(3)] : []),
+      '-i', path.resolve(opts.sourceVideoPath),
+      // Through RGB on purpose: some FFmpeg builds mix up the colour range when the JPEG encoder converts by itself.
+      '-filter_complex', `${filterParts.join(';')};[vout]format=rgb24[vstill];[${sfxGraph.outputLabel}]anullsink`,
+      '-map', '[vstill]', '-ss', Math.max(0, opts.still.atSec).toFixed(3), '-frames:v', '1', '-q:v', '2', '-update', '1',
+      path.resolve(outDir, opts.still.file)],
+    { cwd: outDir, timeout: 60_000, maxBuffer: 1024 * 1024 });
+    if (!fs.existsSync(path.resolve(outDir, opts.still.file))) throw new Error('No frame at that time');
+    return { outputMp4Path: '', durationSec: 0, sizeBytes: 0, sfxAppliedCount: sfxGraph.appliedCueCount, captionCueCount: opts.cues.length };
+  }
+
+  const encode = (encoder: string[]) => run(
+    'ffmpeg',
+    [
+      '-y',
+      '-protocol_whitelist', 'file',
+      '-f', 'mov',
+      '-enable_drefs', '0',
+      '-i', path.resolve(opts.sourceVideoPath),
+      '-filter_complex', filterParts.join(';'),
+      '-map', '[vout]',
+      '-map', `[${sfxGraph.outputLabel}]`,
+      ...encoder,
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      '-ar', '48000',
+      '-movflags', '+faststart',
+      path.resolve(opts.outputMp4Path),
+    ],
+    { cwd: outDir, timeout: 120_000, maxBuffer: 1024 * 1024 },
+  );
+  const encoder = videoEncoderArgs();
+  try {
+    await encode(encoder);
+  } catch (error) {
+    // A hardware encoder that is missing or busy must not fail the clip: encode it on the CPU instead.
+    if (encoder[1] === 'libx264') throw error;
+    await encode(videoEncoderArgs('libx264'));
+  }
+
+  const stat = fs.statSync(opts.outputMp4Path);
+  const totalDur = durations.reduce((a, b) => a + b, 0) - overlapSec;
+  const probe = await run('ffprobe', [
+    '-v', 'error', '-show_entries', 'stream=codec_type,width,height,duration',
+    '-of', 'json', opts.outputMp4Path,
+  ], { timeout: 15_000, maxBuffer: 16_384 });
+  const streams = (JSON.parse(probe.stdout) as {
+    streams?: { codec_type: string; width?: number; height?: number; duration: string }[];
+  }).streams ?? [];
+  const video = streams.find((stream) => stream.codec_type === 'video');
+  const audio = streams.find((stream) => stream.codec_type === 'audio');
+  const durationSec = Number(video?.duration);
+  if (video?.width !== frame.width || video.height !== frame.height || !Number.isFinite(durationSec) ||
+    durationSec <= 0 || Math.abs(durationSec - totalDur) > 0.25) {
+    throw new Error('Rendered video does not match the requested clip');
+  }
+  // The audio must run the whole clip: a truncated track plays as silence after the cut-off.
+  if (!audio || !(Math.abs(Number(audio.duration) - durationSec) <= 0.25)) {
+    throw new Error('Rendered audio does not cover the whole clip');
+  }
+
+  return {
+    outputMp4Path: opts.outputMp4Path,
+    durationSec: Math.round(durationSec * 100) / 100,
+    sizeBytes: stat.size,
+    sfxAppliedCount: sfxGraph.appliedCueCount,
+    captionCueCount: opts.cues.length,
+  };
+}

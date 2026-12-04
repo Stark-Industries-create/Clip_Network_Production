@@ -1,0 +1,18 @@
+# Reviewed false positives: curl examples with placeholder keys, and the public development
+# encryption key that .env.example used to ship. None are real credentials.
+1d57bfaa60c17ab8fe72f169a0d358171ebe9080:apps/web/src/app/docs/page.tsx:curl-auth-header:74
+1d57bfaa60c17ab8fe72f169a0d358171ebe9080:apps/web/src/app/settings/api-keys/page.tsx:curl-auth-header:119
+7ae451fc90b2f631da6d9ce15fc2fc57bd85a2e9:apps/web/src/components/SaasAccountViews.tsx:curl-auth-header:557
+932fe7ff5e901e387151cd79fcd6525c84a80b76:.env.example:generic-api-key:7
+# Made-up Stripe-shaped key the error-monitor test feeds the scrubber to prove it is redacted.
+a34b22fe96890ef2b0fc5e709a5b02f115fb4880:apps/api/src/__tests__/error-monitor.test.ts:stripe-access-token:69
+a34b22fe96890ef2b0fc5e709a5b02f115fb4880:apps/api/src/__tests__/error-monitor.test.ts:stripe-access-token:70
+# Made-up Paddle keys (pdl_sdbx_/pdl_live_ prefixes ending in 456789) the billing and production-config tests use.
+ba132389769b3d94d0bde666604d020d7ce672e3:apps/api/src/__tests__/billing-launch.test.ts:generic-api-key:22
+ba132389769b3d94d0bde666604d020d7ce672e3:apps/api/src/__tests__/providers.test.ts:generic-api-key:158
+ba132389769b3d94d0bde666604d020d7ce672e3:apps/api/src/__tests__/production-config.test.ts:generic-api-key:15
+ba132389769b3d94d0bde666604d020d7ce672e3:apps/api/src/__tests__/production-config.test.ts:generic-api-key:16
+ba132389769b3d94d0bde666604d020d7ce672e3:apps/api/src/__tests__/production-config.test.ts:generic-api-key:42
+# Test fixture webhook secret in the chat connector tests (not a real key).
+0675969bba54bc7e88410b9ba71a143b7bbcbaab:apps/api/src/__tests__/chat-connectors.test.ts:generic-api-key:11
+4c8ec7cbabdeaaba478d8f8ab2b6751af9bccac2:apps/api/src/__tests__/chat-connectors.test.ts:generic-api-key:11

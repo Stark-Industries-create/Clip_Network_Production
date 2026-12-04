@@ -1,0 +1,973 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+import { groupWordsIntoCues, SENTENCE_END, timedWords, type TimedSpeechCue, type TimedWord } from '@clip-network/clip-engine';
+import { transcribeWithApi, type HostedTranscriptionConfig } from '../../integrations/hosted-transcription.js';
+import { rankWithLlm, type HighlightLlmConfig, type LlmPick } from '../../integrations/llm-highlights.js';
+import { createPresignedS3Url, type S3StorageConfig } from '../../integrations/storage.js';
+import { classifySegment, padToPauses, realtimeFactor, selectHighlight, selectHighlights, type SelectedHighlight } from './source-automation.js';
+import { detectSpokenLanguage, diarizeCues, readSilences, snapWordsToPauses, transcribeSpeech, whisperProcessPlan } from './speech-timing.js';
+import { runPool } from '../../services/run-pool.js';
+import { extendForContext, withFlow } from './clip-context.js';
+import { readRecordingSignals } from './youtube-source.js';
+import { AUDIO_SOURCE_PRINTS, downloadAudioRanges, fallbackAudioArgs, parseAudioSource } from './fast-audio.js';
+import { downloadHlsMedia, hlsAudioPlaylist } from './fast-section.js';
+import { recordStages } from '../../services/stage-stats.js';
+import { bestPerStretch, contiguousRuns, firstPassTopWindows, firstPassWindows, firstPassWorthIt } from './first-pass.js';
+import { shareableMedia, shareScan, type ScanPlan } from './shared-scan.js';
+import { audioEventPeaks, audioEventsConfig, detectAudioEvents } from './audio-events.js';
+import { cascadeEnabled, discoverHighlights, discoveryTierFor, modelPrices, type CascadeCost } from '../discovery/cascade.js';
+import { getJudgeConfig } from '../discovery/judge.js';
+import type { PrismaClient } from '@prisma/client';
+
+/** A pause this long in caption audio is treated as the end of a sentence. */
+const CAPTION_SENTENCE_PAUSE_SEC = 0.45;
+
+const run = promisify(execFile);
+
+/** Whisper runs on audio windows of this length so each call stays well inside its timeout. */
+const WHISPER_WINDOW_SEC = 120;
+/** Hosted transcription windows: ten minutes of mono 32 kbps audio is about 2.4 MB per upload. */
+const HOSTED_WINDOW_SEC = 600;
+/** Audio signals and diarization run per window so a long stream never loads into memory at once. */
+const SIGNAL_WINDOW_SEC = 600;
+/** Audio context kept around each candidate when it is re-transcribed for exact sentence edges. */
+const REFINE_CONTEXT_SEC = 20;
+
+export interface AnalysisCost {
+  /** CAPTIONS: the platform's own transcript. WHISPER: the full recording was transcribed here. */
+  transcriptSource: 'CAPTIONS' | 'WHISPER';
+  /** Who transcribes audio for this workspace's plan (transcriptionRouteFor); unused when captions cover it. */
+  transcriptionRoute?: TranscriptionRoute;
+  /** LLM: moments chosen by the language model. RULES: the built-in ranking. CASCADE: the discovery cascade (DISCOVERY_CASCADE=on). */
+  rankedBy: 'LLM' | 'RULES' | 'CASCADE';
+  /** Stage counts, model use, dollars and timings of the discovery cascade, when it ran. */
+  discovery?: CascadeCost;
+  /** Laughter, applause and cheering moments found in the audio (AUDIO_EVENTS_ENABLED=true). */
+  audioEventPeaks?: number;
+  recordingSec: number;
+  wallSec: number;
+  audioBytes: number;
+  /** Seconds of audio that went through local whisper (whole recording, or candidate windows only). */
+  whisperAudioSec: number;
+  /** Seconds of audio sent to the hosted transcription API. */
+  hostedAsrSec: number;
+  llmInputTokens: number;
+  llmOutputTokens: number;
+  captionWords: number;
+  candidatesRefined: number;
+  /** Language whisper detected once for the recording, when it was not set on the creator. */
+  detectedLanguage?: string | null;
+  /** Windows transcribed, windows left out as near-silent, and parallel whisper processes used. */
+  windowsTranscribed?: number;
+  windowsSkipped?: number;
+  /** Windows other workers transcribed (shared-scan.ts). */
+  windowsHelped?: number;
+  /** Windows a long recording's energy gate left untranscribed (transcriptionBudget). */
+  windowsGated?: number;
+  /** Windows a first pass transcribed (first-pass.ts). */
+  firstPassWindows?: number;
+  /** The audio came in parallel byte ranges (fast-audio.ts) rather than through yt-dlp. */
+  audioRanged?: boolean;
+  whisperProcesses?: number;
+  /** Wall time per step in milliseconds (meta, captions, audio, signals, transcribe, diarize, rank, refine, write). */
+  stepsMs?: Record<string, number>;
+  /** Wall time of each transcribed window in milliseconds; windows reloaded from saved progress are left out. */
+  windowMs?: number[];
+}
+
+/** Collects wall time per named step: each call charges the time since the previous call to `name`. */
+export function stepTimer(start = Date.now()) {
+  const steps: Record<string, number> = {};
+  let mark = start;
+  return {
+    steps,
+    step(name: string) {
+      const now = Date.now();
+      steps[name] = (steps[name] ?? 0) + (now - mark);
+      mark = now;
+    },
+  };
+}
+
+export interface AnalysisRequest {
+  platform: string;
+  videoUrl: string;
+  title: string;
+  spokenLanguage: string;
+  requiredTopics: readonly string[];
+  bannedKeywords: readonly string[];
+  /** Compliance-aware quality score used by selection (0 rejects). */
+  score: (transcript: string) => number;
+  /** Longest recording the workspace plan allows, in seconds. */
+  maxRecordingSec: number;
+  /**
+   * Candidates to keep per clip slot. Shared analyses keep a wider pool (for example 3) so every
+   * workspace can pick its own best moments under its own rules.
+   */
+  candidatePool?: number;
+  /** Benchmarks only: ignore platform captions so the whole recording goes through transcription. */
+  skipCaptions?: boolean;
+  /**
+   * Scan a long recording without captions only where its audio signals are strongest, and return a `partial`
+   * outcome with the best moments there (first-pass.ts). Set while the recording has no clips yet.
+   */
+  firstPass?: boolean;
+  /** Called with how far the scan is (0-1) as it goes; it must not throw. */
+  onProgress?: (fraction: number) => void;
+  /** Plan of the workspace that asked for the analysis: how deep the discovery cascade evaluates. */
+  planTier?: string;
+  /** Chat bursts during the broadcast, in recording seconds (live chat capture, chat-activity.ts). */
+  chatPeaks?: readonly number[];
+  /**
+   * Only this part of the recording (seconds from its start). Its audio alone is downloaded and analysed,
+   * the plan is charged its length, and every time in the output is still measured from the recording's start.
+   */
+  segment?: { startSec: number; endSec: number } | null;
+  /**
+   * Called once with moments picked from the platform's captions alone, seconds after the analysis starts and long
+   * before the audio is in, so people can watch the original moments while the clips are made. Recording seconds.
+   * It must not throw.
+   */
+  onDraftMoments?: (moments: DraftMoment[]) => void;
+}
+
+/** A moment picked from captions alone, before the full analysis: what is said and where, in recording seconds. */
+export interface DraftMoment { startSec: number; endSec: number; transcript: string }
+
+/** The first look at a captioned recording: its strongest moments by what is said. Pure, for tests. */
+export function draftMoments(words: readonly TimedWord[], durationSec: number, offsetSec: number, score: (text: string) => number): DraftMoment[] {
+  const cues = punctuateByPauses(groupWordsIntoCues([...words].map((word) => ({ ...word })), 32, CAPTION_SENTENCE_PAUSE_SEC), CAPTION_SENTENCE_PAUSE_SEC);
+  if (!cues.length) return [];
+  const picks = selectHighlights({ durationSec, cues, beats: [], peaks: [], scenes: [], pauses: [] }, score, Math.ceil(durationSec / 600) + 2);
+  return [...picks].sort((a, b) => b.rank - a.rank).map((pick) => ({
+    startSec: Math.round((pick.startSec + offsetSec) * 100) / 100,
+    endSec: Math.round((pick.endSec + offsetSec) * 100) / 100,
+    transcript: pick.transcript.slice(0, 280),
+  }));
+}
+
+/**
+ * How long the audio download may take: the whole recording's audio, even when only a part is analysed. A part
+ * fetched with yt-dlp's `--download-sections` is read through ffmpeg at about real time (1.7x measured on a YouTube
+ * broadcast: 10 minutes for a 20-minute part), while the whole file's audio comes many times faster (a 5.5-hour
+ * broadcast in about 2 minutes). So the whole audio is downloaded and the part is cut from it locally.
+ */
+export function audioDownloadTimeoutMs(recordingSec: number) {
+  return Math.max(300_000, recordingSec * 400);
+}
+
+/** Times in an analysis of a segment, moved to count from the recording's start. Pure, for tests. */
+export function shiftManifestToRecording<M extends {
+  durationSec: number; cues: TimedSpeechCue[]; beats: number[]; peaks: number[]; scenes: number[];
+  pauses: { startSec: number; endSec: number }[];
+}, H extends { startSec: number; endSec: number }>(manifest: M, highlights: H[], offsetSec: number, recordingSec: number) {
+  const at = (t: number) => t + offsetSec;
+  return {
+    manifest: {
+      ...manifest,
+      durationSec: Math.max(recordingSec, at(manifest.durationSec)),
+      cues: manifest.cues.map((cue) => ({
+        ...cue, startSec: at(cue.startSec), endSec: at(cue.endSec),
+        ...(cue.words ? { words: cue.words.map((word) => ({ ...word, startSec: at(word.startSec), endSec: at(word.endSec) })) } : {}),
+      })),
+      beats: manifest.beats.map(at), peaks: manifest.peaks.map(at), scenes: manifest.scenes.map(at),
+      pauses: manifest.pauses.map((pause) => ({ startSec: at(pause.startSec), endSec: at(pause.endSec) })),
+    },
+    // A highlight's own cues count from the highlight's start, so only its edges move; its precise words (absolute) move too.
+    highlights: highlights.map((highlight) => {
+      const speech = (highlight as { speech?: TimedSpeechCue[] }).speech;
+      return {
+        ...highlight, startSec: at(highlight.startSec), endSec: at(highlight.endSec),
+        ...(speech ? { speech: speech.map((cue) => ({
+          ...cue, startSec: at(cue.startSec), endSec: at(cue.endSec),
+          ...(cue.words ? { words: cue.words.map((word) => ({ ...word, startSec: at(word.startSec), endSec: at(word.endSec) })) } : {}),
+        })) } : {}),
+      };
+    }),
+  };
+}
+
+/** A requested segment kept inside the recording; null when it leaves less than a clip's worth. */
+export function clampSegment(segment: { startSec: number; endSec: number } | null | undefined, recordingSec: number) {
+  if (!segment) return null;
+  const startSec = Math.max(0, Math.floor(segment.startSec));
+  const endSec = Math.min(recordingSec, Math.ceil(segment.endSec));
+  return endSec - startSec >= 60 ? { startSec, endSec } : null;
+}
+
+/** Longest clip the discovery cascade proposes; each workspace's own length range then filters (DISCOVERY_MAX_CLIP_SEC). */
+function discoveryBand(env: NodeJS.ProcessEnv = process.env) {
+  const max = Number(env['DISCOVERY_MAX_CLIP_SEC']);
+  const maxSec = Number.isFinite(max) && max >= 20 && max <= 180 ? max : 90;
+  return { minSec: 10, targetSec: Math.min(30, maxSec), maxSec };
+}
+
+export type AnalysisOutcome =
+  /** `partial`: a first pass; the recording is analysed again for the rest (first-pass.ts). */
+  | { status: 'READY'; cost: AnalysisCost; partial?: boolean }
+  | { status: 'NOT_READY'; reason: string }
+  | { status: 'TOO_LONG'; durationSec: number };
+
+/**
+ * Words from a YouTube json3 caption track. Auto-generated tracks time every word (tOffsetMs); a word
+ * ends where the next one starts, or where its caption event ends. Manual tracks time whole lines, which
+ * are shared across their words by length.
+ */
+export function parseJson3Words(json: unknown): TimedWord[] {
+  const events = (json as { events?: { tStartMs?: number; dDurationMs?: number; segs?: { utf8?: string; tOffsetMs?: number }[] }[] })
+    ?.events ?? [];
+  const words: TimedWord[] = [];
+  for (const event of events) {
+    if (typeof event.tStartMs !== 'number' || !event.segs?.length) continue;
+    const eventEnd = (event.tStartMs + (event.dDurationMs ?? 0)) / 1000;
+    const segs = event.segs.filter(seg => (seg.utf8 ?? '').trim() && seg.utf8 !== '\n');
+    const timed = segs.some(seg => typeof seg.tOffsetMs === 'number');
+    if (!timed) {
+      const text = segs.map(seg => seg.utf8).join('').replace(/\s+/g, ' ').trim();
+      if (text) words.push(...timedWords({ startSec: event.tStartMs / 1000, endSec: Math.max(eventEnd, event.tStartMs / 1000 + 0.2), text }));
+      continue;
+    }
+    segs.forEach((seg, index) => {
+      const startSec = (event.tStartMs! + (seg.tOffsetMs ?? 0)) / 1000;
+      const next = segs[index + 1];
+      const endSec = next ? (event.tStartMs! + (next.tOffsetMs ?? 0)) / 1000 : eventEnd;
+      for (const text of seg.utf8!.trim().split(/\s+/)) {
+        if (text) words.push({ startSec, endSec: Math.max(startSec + 0.05, endSec), text });
+      }
+    });
+  }
+  words.sort((a, b) => a.startSec - b.startSec);
+  for (let i = 0; i < words.length - 1; i++) words[i]!.endSec = Math.min(words[i]!.endSec, Math.max(words[i]!.startSec + 0.05, words[i + 1]!.startSec));
+  return words;
+}
+
+/**
+ * Automatic captions have no punctuation or capitals, but selection looks for sentence edges. A pause of
+ * `pauseSec` or more is treated as a sentence end: the line before it gets a period and the line after
+ * it a capital. Exact punctuation comes later, when candidates are re-transcribed.
+ */
+export function punctuateByPauses(cues: TimedSpeechCue[], pauseSec = 0.6): TimedSpeechCue[] {
+  const punctuated = cues.some(cue => /[.!?।]$/.test(cue.text.trim()));
+  if (punctuated) return cues;
+  return cues.map((cue, index) => {
+    const next = cues[index + 1];
+    const previous = cues[index - 1];
+    const ends = !next || next.startSec - cue.endSec >= pauseSec;
+    const starts = !previous || cue.startSec - previous.endSec >= pauseSec;
+    let text = cue.text.trim();
+    if (starts) text = text.charAt(0).toLocaleUpperCase() + text.slice(1);
+    if (ends) text = `${text}.`;
+    return { ...cue, text };
+  });
+}
+
+/** yt-dlp caption language list for a creator's spoken language. */
+export function captionLanguages(spokenLanguage: string) {
+  // "-orig" is YouTube's automatic transcript in the spoken language (not a machine translation).
+  return spokenLanguage === 'auto' ? '.*-orig' : `${spokenLanguage},${spokenLanguage}-orig`;
+}
+
+function ytDlpArgs(platform: string) {
+  return ['-m', 'yt_dlp', '--ignore-config', '--no-playlist', '--socket-timeout', '15', '--retries', '2',
+    '--no-warnings', '--output-na-placeholder', 'null', ...(platform === 'YOUTUBE' ? ['--js-runtimes', 'node'] : [])];
+}
+
+/** YouTube usually publishes automatic captions within this long after a recording becomes available. */
+export const CAPTION_WAIT_MS = 45 * 60_000;
+
+/**
+ * Wait (free) instead of transcribing (paid) while a YouTube recording's captions may still appear.
+ * Twitch and Kick never get captions, so they never wait.
+ */
+export function shouldWaitForCaptions(platform: string, captioned: boolean, waitingSinceMs: number, nowMs: number) {
+  return platform === 'YOUTUBE' && !captioned && nowMs - waitingSinceMs < CAPTION_WAIT_MS;
+}
+
+/**
+ * Turn the model's line ranges into candidate clips. Ranges must be 10-60 seconds and pass the creator's
+ * compliance score; the best hook wins, overlaps are dropped, and at most one clip per ten minutes
+ * (rounded up) is kept. Weak picks are dropped rather than used to fill slots.
+ */
+export function picksToHighlights(picks: readonly LlmPick[], cues: readonly TimedSpeechCue[], durationSec: number,
+  score: (text: string) => number, peaks: readonly number[] = [], minHook = 50, limit = Math.ceil(durationSec / 600)): SelectedHighlight[] {
+  const candidates = picks.flatMap(pick => {
+    if (pick.hookScore < minHook) return [];
+    const range = cues.slice(pick.firstLine, pick.lastLine + 1);
+    const startSec = range[0]?.startSec;
+    const endSec = range.at(-1)?.endSec;
+    if (startSec === undefined || endSec === undefined || endSec - startSec < 10 || endSec - startSec > 60) return [];
+    const transcript = range.map(cue => cue.text.trim()).join(' ');
+    if (!score(transcript)) return [];
+    const highlight: SelectedHighlight = {
+      startSec, endSec, transcript, rank: pick.hookScore,
+      contentType: classifySegment(cues, startSec, endSec, peaks),
+      scores: { hook: pick.hookScore, ...pick.scores },
+      ...(pick.category ? { category: pick.category } : {}),
+      ...(pick.reason ? { reason: pick.reason } : {}),
+      ...(pick.title ? { title: pick.title } : {}),
+      ...(pick.reasons ? { reasons: pick.reasons } : {}),
+      cues: range.map(cue => ({ ...cue, startSec: cue.startSec - startSec, endSec: cue.endSec - startSec })),
+    };
+    return [highlight];
+  }).sort((a, b) => b.rank - a.rank);
+  const kept: SelectedHighlight[] = [];
+  for (const candidate of candidates) {
+    if (kept.length >= limit) break;
+    if (kept.some(other => candidate.startSec < other.endSec && other.startSec < candidate.endSec)) continue;
+    kept.push(candidate);
+  }
+  return kept.sort((a, b) => a.startSec - b.startSec);
+}
+
+/**
+ * Snap a model-chosen range to exact sentence edges in a precise transcript of the same audio: start at
+ * the sentence that begins nearest the old start, end at the first sentence end at or just after the old
+ * end. The moment itself is kept; only its edges move by a few seconds.
+ */
+export function snapToSentences(precise: readonly TimedSpeechCue[], startSec: number, endSec: number) {
+  const opens = (i: number) => i === 0 || SENTENCE_END.test(precise[i - 1]!.text.trim());
+  const starts = precise.map((cue, i) => ({ cue, i })).filter(({ cue, i }) => opens(i) && Math.abs(cue.startSec - startSec) <= 3);
+  const first = starts.sort((a, b) => Math.abs(a.cue.startSec - startSec) - Math.abs(b.cue.startSec - startSec))[0];
+  if (!first) return null;
+  // Prefer finishing the sentence in progress; end up to two seconds early only if it runs on too long.
+  const closesWithin = (from: number) => precise.findIndex((cue, i) => i >= first.i && cue.endSec >= from &&
+    cue.endSec <= endSec + 6 && SENTENCE_END.test(cue.text.trim()));
+  const after = closesWithin(endSec);
+  const lastIndex = after >= 0 ? after : closesWithin(endSec - 2);
+  if (lastIndex < 0) return null;
+  const range = precise.slice(first.i, lastIndex + 1);
+  const duration = precise[lastIndex]!.endSec - first.cue.startSec;
+  return duration >= 10 && duration <= 60 ? range : null;
+}
+
+/**
+ * Share of the non-silent windows transcribed first (`ANALYSIS_TRANSCRIBE_SHARE`, 0.1-1, default 1 = all).
+ * Below 1 the rest is transcribed only when the first part gives too few moments. Lower it only after
+ * the benchmark shows clip choice holds up.
+ */
+function transcribeShare() {
+  const value = Number(process.env['ANALYSIS_TRANSCRIBE_SHARE'] ?? 1);
+  return Number.isFinite(value) ? Math.min(1, Math.max(0.1, value)) : 1;
+}
+
+/** Where a window is too quiet to hold anything worth transcribing. */
+const SILENT_WINDOW_SPEECH = 0.1;
+
+/** Recordings longer than this with no captions are transcribed only in their strongest windows (energy gate). */
+export const LONG_RECORDING_GATE_SEC = 90 * 60;
+/** Share of a gated recording's windows transcribed: the best scored ones and their neighbours (35-40 %). */
+export const LONG_RECORDING_SHARE = 0.375;
+
+export type TranscriptionRoute = 'HOSTED' | 'LOCAL';
+
+/**
+ * Who transcribes a recording without captions. Paid plans use the hosted Whisper API when it is configured
+ * (local whisper is its fallback); Free uses local whisper on the worker's own CPU, and the hosted API only when
+ * this worker has no local model. Platform captions, when a recording has them, come before either.
+ */
+export function transcriptionRouteFor(planTier: string | undefined, available: { hosted: boolean; local: boolean }): TranscriptionRoute {
+  if (!available.hosted) return 'LOCAL';
+  if (!available.local) return 'HOSTED';
+  return (planTier ?? 'FREE') === 'FREE' ? 'LOCAL' : 'HOSTED';
+}
+
+/**
+ * The window share to transcribe and whether the energy gate applies: recordings over LONG_RECORDING_GATE_SEC
+ * without captions transcribe only LONG_RECORDING_SHARE of their windows (never widened afterwards); shorter
+ * ones follow `ANALYSIS_TRANSCRIBE_SHARE`.
+ */
+export function transcriptionBudget(durationSec: number, captioned: boolean, share = transcribeShare()) {
+  const gated = !captioned && durationSec > LONG_RECORDING_GATE_SEC;
+  return gated ? { gated, share: Math.min(share, LONG_RECORDING_SHARE), budget: LONG_RECORDING_SHARE } : { gated, share, budget: undefined };
+}
+
+export interface WindowPlan {
+  /** Windows to transcribe now, most promising first. */
+  first: number[];
+  /** Windows transcribed only if the first ones do not give enough moments. */
+  later: number[];
+  /** Windows left out: almost no sound above the silence threshold and no loud or most-replayed moment. */
+  skipped: number[];
+  /** Share of each window that is not silence, by index. */
+  speech: number[];
+}
+
+/**
+ * Order the transcription windows by how likely they are to hold a clip: the share of the window that is
+ * not silence, loud moments (audio RMS peaks), most-replayed points (YouTube heatmap) and chat bursts.
+ * Near-silent windows with no signal are skipped. `share` (0.1-1) transcribes only the best part first, plus
+ * each chosen window's neighbours for context; with the default 1 every window that is not near-silent is
+ * transcribed. `budget` (0-1 of all windows) caps the first part including those neighbours (energy gate).
+ */
+/**
+ * Transcript lines sorted, each starting no earlier than the previous one ends and ending inside the
+ * recording; lines left with no length or no text are dropped. Words inside a line are clipped the same way.
+ */
+export function orderedCues(cues: readonly TimedSpeechCue[], durationSec: number): TimedSpeechCue[] {
+  let previousEnd = 0;
+  return [...cues].sort((a, b) => a.startSec - b.startSec).flatMap((cue) => {
+    const startSec = Math.max(cue.startSec, previousEnd);
+    const endSec = Math.min(cue.endSec, durationSec);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec - startSec < 0.02 || !cue.text?.trim()) return [];
+    previousEnd = endSec;
+    const words = cue.words?.flatMap((word) => {
+      const from = Math.max(word.startSec, startSec);
+      const to = Math.min(word.endSec, endSec);
+      return to > from ? [{ ...word, startSec: from, endSec: to }] : [];
+    });
+    return [{ ...cue, startSec, endSec, ...(words ? { words } : {}) }];
+  });
+}
+
+export function planTranscriptionWindows(input: {
+  durationSec: number; windowSec: number; silences: readonly { startSec: number; endSec: number }[];
+  peaks: readonly number[]; replayPeaks: readonly number[]; chatPeaks?: readonly number[]; share?: number; budget?: number;
+}): WindowPlan {
+  const count = Math.max(1, Math.ceil(input.durationSec / input.windowSec));
+  const speech: number[] = [];
+  const score: number[] = [];
+  const skipped: number[] = [];
+  const eligible: number[] = [];
+  for (let index = 0; index < count; index++) {
+    const start = index * input.windowSec;
+    const end = Math.min(input.durationSec, start + input.windowSec);
+    const silent = input.silences.reduce((sum, s) => sum + Math.max(0, Math.min(end, s.endSec) - Math.max(start, s.startSec)), 0);
+    const ratio = end > start ? Math.max(0, 1 - silent / (end - start)) : 0;
+    const inside = (t: number) => t >= start && t < end;
+    const loud = input.peaks.filter(inside).length;
+    const replayed = input.replayPeaks.some(inside);
+    const chat = (input.chatPeaks ?? []).filter(inside).length;
+    speech.push(Math.round(ratio * 100) / 100);
+    score.push(ratio + 0.25 * Math.min(4, loud) + (replayed ? 1 : 0) + 0.5 * Math.min(2, chat));
+    if (ratio < SILENT_WINDOW_SPEECH && !loud && !replayed && !chat) skipped.push(index);
+    else eligible.push(index);
+  }
+  const ranked = [...eligible].sort((a, b) => score[b]! - score[a]! || a - b);
+  const share = Math.min(1, Math.max(0.1, input.share ?? 1));
+  const limit = input.budget === undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.ceil(count * Math.min(1, Math.max(0, input.budget))));
+  if (share >= 1 && limit >= ranked.length) return { first: ranked, later: [], skipped, speech };
+  const top = ranked.slice(0, Math.ceil(ranked.length * share));
+  const chosen = new Set<number>();
+  const add = (index: number) => { if (chosen.size < limit) chosen.add(index); };
+  // Each of the best windows with its neighbours for context, best first, until the budget (when given) is used.
+  for (const index of top) {
+    add(index);
+    for (const neighbour of [index - 1, index + 1]) if (eligible.includes(neighbour)) add(neighbour);
+  }
+  return { first: ranked.filter(i => chosen.has(i)), later: ranked.filter(i => !chosen.has(i)), skipped, speech };
+}
+
+/** Saved scan progress: which windows are already stored. Older saves kept a count of finished windows. */
+export function savedWindows(progress: { durationSec: number; windowSec?: number; nextWindow?: number; done?: number[] } | null,
+  durationSec: number, windowSec: number) {
+  if (!progress || progress.durationSec !== durationSec || (progress.windowSec ?? WHISPER_WINDOW_SEC) !== windowSec) return new Set<number>();
+  if (Array.isArray(progress.done)) return new Set(progress.done.filter(n => Number.isInteger(n) && n >= 0));
+  return new Set(Array.from({ length: Math.max(0, progress.nextWindow ?? 0) }, (_, i) => i));
+}
+
+export interface AnalyzerOptions {
+  /** With the database, idle workers help transcribe long recordings (shared-scan.ts). */
+  prisma?: PrismaClient | undefined;
+  /** Local whisper model; used when no hosted transcription is configured, and as its fallback. */
+  modelPath?: string | undefined;
+  /** Faster model for the whole-recording scan (`WHISPER_SCAN_MODEL`); clip edges keep `modelPath`. */
+  scanModelPath?: string | undefined;
+  /** English-only scan model (`WHISPER_SCAN_MODEL_EN`), used when the recording is detected as English. */
+  scanModelPathEn?: string | undefined;
+  asr?: HostedTranscriptionConfig | null | undefined;
+  llm?: HighlightLlmConfig | null | undefined;
+}
+
+/**
+ * Analyze a recording from YouTube, Twitch or Kick without downloading its video.
+ *
+ * 1. Words: the platform's caption track when it has one (YouTube; fresh recordings wait up to 45 minutes
+ *    for it). Otherwise the audio is transcribed, by a hosted Whisper API when configured.
+ * 2. Audio only: loud moments, real pauses and per-window speaker labels.
+ * 3. Moments: an LLM ranks numbered transcript lines (with loud and most-replayed markers) when
+ *    configured; the rule-based ranking is the fallback. Only the audio around each chosen moment is
+ *    re-transcribed, to cut on exact sentence edges. Video is fetched later for the chosen sections only.
+ *
+ * Writes transcript.json (with the chosen `highlights`) under `prefix` and returns its measured cost.
+ */
+export function createRecordingAnalyzer(options: AnalyzerOptions) {
+  const python = process.env['YOUTUBE_SOURCE_PYTHON'] || 'python3';
+  const { modelPath, asr, llm } = options;
+  if (!modelPath && !asr) throw new Error('Recording analysis needs a local whisper model or a hosted transcription API');
+
+  return async (request: AnalysisRequest, storage: S3StorageConfig, prefix: string): Promise<AnalysisOutcome> => {
+    const started = Date.now();
+    // Paid plans transcribe on the hosted API, Free on local whisper (transcriptionRouteFor).
+    const route = transcriptionRouteFor(request.planTier, { hosted: !!asr, local: !!modelPath });
+    const hosted = route === 'HOSTED' ? asr : null;
+    const timer = stepTimer(started);
+    const windowMs: number[] = [];
+    const args = ytDlpArgs(request.platform);
+    const { stdout } = await run(python, [...args, '--skip-download', '--print', '%(duration)j', '--print', '%(live_status)j',
+      // The same call picks the small audio format and prints its media URL (fast-audio.ts): no second extraction.
+      '--print', '%(heatmap)j', ...AUDIO_SOURCE_PRINTS, request.videoUrl], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+    const [durationJson, statusJson, heatmapJson, ...audioLines] = stdout.trim().split(/\r?\n/);
+    const audioSource = parseAudioSource(audioLines);
+    const recordingSec = Number(JSON.parse(durationJson || 'null'));
+    const status: unknown = JSON.parse(statusJson || 'null');
+    if (['is_live', 'is_upcoming', 'post_live'].includes(String(status))) return { status: 'NOT_READY', reason: 'The broadcast is still live or processing.' };
+    if (!Number.isFinite(recordingSec) || recordingSec < 12) return { status: 'NOT_READY', reason: 'The recording is not available yet.' };
+    // A segment is analysed as if it were the whole recording; times move back to the recording at the end.
+    const segment = clampSegment(request.segment, recordingSec);
+    const offsetSec = segment?.startSec ?? 0;
+    const durationSec = segment ? segment.endSec - segment.startSec : recordingSec;
+    if (durationSec > request.maxRecordingSec) return { status: 'TOO_LONG', durationSec };
+    timer.step('meta');
+
+    // Generous but bounded: about real time for locally transcribed recordings, minutes otherwise.
+    const signal = AbortSignal.timeout(Math.min(6 * 3600, 600 + durationSec * 1.5) * 1000);
+    const heatmap = JSON.parse(heatmapJson || 'null') as { start_time: number; value: number }[] | null;
+    const replayPeaks = Array.isArray(heatmap) ? heatmap.filter((point, i) =>
+      Number.isFinite(point.start_time) && point.start_time - offsetSec >= 0 && point.start_time - offsetSec <= durationSec &&
+      point.value > 0.7 && point.value > (heatmap[i - 1]?.value ?? 0) && point.value >= (heatmap[i + 1]?.value ?? 0),
+    ).map(point => point.start_time - offsetSec) : [];
+
+    const objectUrl = (name: string, method: 'GET' | 'PUT') => createPresignedS3Url({ config: storage, method, objectKey: `${prefix}/${name}` });
+    const put = async (name: string, body: string, type = 'application/json') => {
+      const response = await fetch(objectUrl(name, 'PUT'), { method: 'PUT', body, headers: { 'Content-Type': type }, signal });
+      if (!response.ok) throw new Error('Could not store analysis output');
+    };
+    const getJson = async <T>(name: string): Promise<T | null> => {
+      const response = await fetch(objectUrl(name, 'GET'), { signal });
+      if (response.status === 404) return null;
+      if (!response.ok) throw new Error('Could not read analysis progress');
+      return await response.json() as T;
+    };
+
+    const directory = await mkdtemp(join(tmpdir(), 'clip-analysis-'));
+    const cost: AnalysisCost = {
+      transcriptSource: 'CAPTIONS', transcriptionRoute: route, rankedBy: 'RULES', recordingSec: durationSec, wallSec: 0, audioBytes: 0, whisperAudioSec: 0,
+      hostedAsrSec: 0, captionWords: 0, candidatesRefined: 0, llmInputTokens: 0, llmOutputTokens: 0,
+      stepsMs: timer.steps, windowMs,
+    };
+    /** Transcribe a local audio file with the hosted API when configured, else (or on failure) local whisper. */
+    // Windows are scanned quickly; candidate moments are then re-transcribed precisely ('refine').
+    let spokenLanguage = request.spokenLanguage;
+    let scanModel = modelPath;
+    const transcribe = async (file: string, length: number, precise = true,
+      extra: { dir?: string; threads?: number; silences?: { startSec: number; endSec: number }[] } = {}): Promise<TimedSpeechCue[]> => {
+      const dir = extra.dir ?? directory;
+      if (hosted) {
+        try {
+          const words = await transcribeWithApi(hosted, join(dir, file), length, spokenLanguage, signal);
+          cost.hostedAsrSec += length;
+          return groupWordsIntoCues(words);
+        } catch (error) {
+          if (!modelPath || signal.aborted) throw error;
+          console.warn('Hosted transcription failed; using local whisper', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+      cost.whisperAudioSec += length;
+      // The quick scan may use a faster model; precise clip edges keep the main one.
+      const model = !precise && scanModel ? scanModel : modelPath!;
+      return transcribeSpeech(dir, file, model, length, signal, spokenLanguage, precise,
+        { ...(extra.threads ? { threads: extra.threads } : {}), ...(extra.silences ? { silences: extra.silences } : {}) });
+    };
+    // Small mono audio: cheap to upload and quick to decode locally.
+    const extract = (from: number, length: number, output: string, file: string) => run('ffmpeg', ['-y', '-v', 'error',
+      '-ss', String(from), '-t', String(length), '-i', file, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'aac', '-b:a', '32k', output],
+    { cwd: directory, timeout: 300_000, signal });
+
+    try {
+      // 1. Platform captions (YouTube). Free, and seconds instead of CPU-hours.
+      let words: TimedWord[] = [];
+      if (request.platform === 'YOUTUBE' && !request.skipCaptions) {
+        await run(python, [...args, '--skip-download', '--write-subs', '--write-auto-subs', '--sub-format', 'json3',
+          '--sub-langs', captionLanguages(request.spokenLanguage), '-o', 'captions.%(ext)s', request.videoUrl],
+        { cwd: directory, timeout: 120_000, maxBuffer: 1024 * 1024, signal }).catch(() => undefined);
+        const files = (await readdir(directory)).filter(name => name.endsWith('.json3'));
+        // Prefer a creator-uploaded track (punctuated) over the automatic one.
+        const chosen = files.find(name => !name.includes('-orig')) ?? files[0];
+        if (chosen) {
+          words = parseJson3Words(JSON.parse(await readFile(join(directory, chosen), 'utf8')))
+            .filter((word) => word.startSec >= offsetSec && word.endSec <= offsetSec + durationSec)
+            .map((word) => ({ ...word, startSec: word.startSec - offsetSec, endSec: word.endSec - offsetSec }));
+        }
+        cost.captionWords = words.length;
+      }
+      const captioned = words.length >= Math.max(20, durationSec / 30);
+      if (captioned && request.onDraftMoments) {
+        try { request.onDraftMoments(draftMoments(words, durationSec, offsetSec, request.score)); } catch { /* only shown */ }
+      }
+      if (request.platform === 'YOUTUBE' && !captioned && !request.skipCaptions) {
+        // YouTube adds automatic captions some minutes after a recording appears. Waiting is free;
+        // transcribing the whole recording is not. Twitch and Kick never get captions, so they never wait.
+        const wait = await getJson<{ since: number }>('caption-wait.json');
+        const since = wait?.since ?? Date.now();
+        if (!wait) await put('caption-wait.json', JSON.stringify({ since }));
+        if (shouldWaitForCaptions(request.platform, captioned, since, Date.now())) {
+          return { status: 'NOT_READY', reason: 'Waiting for YouTube captions (up to 45 minutes after the recording appears).' };
+        }
+      }
+      timer.step('captions');
+
+      // 2. Audio only, decoded once to 16 kHz mono PCM (about 115 MB an hour): every later step cuts exact spans from
+      // it without decoding the recording again.
+      const audio = 'audio.wav';
+      const decode = (input: string) => run('ffmpeg', ['-y', '-v', 'error',
+        ...(segment ? ['-ss', String(segment.startSec), '-t', String(durationSec)] : []),
+        '-i', input, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audio],
+      { cwd: directory, timeout: Math.max(300_000, durationSec * 200), signal });
+      // A part is not read straight from the platform's media URL: YouTube serves a plain read at about real time (a
+      // 20-minute part was still downloading after 10 minutes), and this ffmpeg (5.1) cannot fetch in the ~10 MB range
+      // chunks yt-dlp uses to get full speed. The whole audio comes faster (2-9 minutes for 5-11 hour broadcasts).
+      // The smallest speech-grade format in parallel 10 MB ranges (fast-audio.ts): 3.7 s instead of 30-145 s for a
+      // 5.5-hour broadcast. yt-dlp (fragments in parallel) when that is not possible or fails.
+      let ranged = false;
+      if (audioSource) {
+        try {
+          await downloadAudioRanges(audioSource, join(directory, `audio.src.${audioSource.ext}`), { signal });
+          ranged = true;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          console.warn('Ranged audio download failed; using yt-dlp', error instanceof Error ? error.message : 'unknown');
+          await rm(join(directory, `audio.src.${audioSource.ext}`), { force: true });
+        }
+      }
+      // Twitch and Kick audio is HLS: every segment fetched in parallel (fast-section.ts), 7.9 hours in about 25 s
+      // instead of 158 s through yt-dlp.
+      const hlsAudio = ranged ? null : hlsAudioPlaylist(audioLines);
+      if (hlsAudio) {
+        try {
+          await downloadHlsMedia(hlsAudio, join(directory, 'audio.src.ts'), { signal });
+          ranged = true;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          console.warn('Parallel HLS audio download failed; using yt-dlp', error instanceof Error ? error.message : 'unknown');
+          await rm(join(directory, 'audio.src.ts'), { force: true });
+        }
+      }
+      if (!ranged) {
+        await run(python, [...args, ...fallbackAudioArgs(), '-x',
+          '-o', 'audio.%(ext)s', request.videoUrl], { cwd: directory, timeout: audioDownloadTimeoutMs(recordingSec), maxBuffer: 1024 * 1024, signal });
+      }
+      cost.audioRanged = ranged;
+      const downloaded = (await readdir(directory)).find(name => name.startsWith('audio.') && name !== audio);
+      if (!downloaded) throw new Error('Audio download produced no file');
+      cost.audioBytes = (await stat(join(directory, downloaded))).size;
+      timer.step('audio');
+      // For a part, only the part is decoded.
+      await decode(downloaded);
+      await rm(join(directory, downloaded), { force: true });
+      timer.step('decode');
+      const progress = (fraction: number) => { try { request.onProgress?.(fraction); } catch { /* progress is only shown */ } };
+      progress(0.05);
+
+      const { processes, threads } = whisperProcessPlan();
+      cost.whisperProcesses = processes;
+      /** A span of the decoded audio as a WAV file in its own folder, so parallel steps never share files. */
+      const cutSpan = async (name: string, from: number, length: number) => {
+        const dir = join(directory, name);
+        await mkdir(dir, { recursive: true });
+        await run('ffmpeg', ['-y', '-v', 'error', '-ss', String(from), '-t', String(length), '-i', join('..', audio), '-c:a', 'pcm_s16le', 'span.wav'],
+          { cwd: dir, timeout: 300_000, signal });
+        return dir;
+      };
+
+      // 3a. Audio signals and real pauses, per window (bounded memory on long streams), several at once.
+      const signalWindows = Array.from({ length: Math.ceil(durationSec / SIGNAL_WINDOW_SEC) }, (_, i) => i * SIGNAL_WINDOW_SEC);
+      const signalResults = await runPool(signalWindows, processes, async (start) => {
+        const end = Math.min(durationSec, start + SIGNAL_WINDOW_SEC);
+        const { stderr } = await run('ffmpeg', ['-hide_banner', '-ss', String(start), '-t', String(end - start), '-i', audio, '-af',
+          'silencedetect=n=-35dB:d=0.3,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level',
+          '-f', 'null', '-'], { cwd: directory, timeout: 600_000, maxBuffer: 64 * 1024 * 1024, signal });
+        return {
+          signals: readRecordingSignals(stderr, start, end),
+          silences: readSilences(stderr, end - start).map(s => ({ startSec: s.startSec + start, endSec: s.endSec + start })),
+        };
+      });
+      const beats = [...replayPeaks];
+      const peaks: number[] = [];
+      const silences: { startSec: number; endSec: number }[] = [];
+      for (const result of signalResults) {
+        beats.push(...result.signals.beats);
+        peaks.push(...result.signals.peaks);
+        silences.push(...result.silences);
+      }
+      timer.step('signals');
+      progress(0.1);
+
+      let cues: TimedSpeechCue[];
+      /** Set on a first pass: the stretches of windows it transcribed. */
+      let partialRuns: number[][] | null = null;
+      if (captioned) {
+        // Caption word times run together; the audio's own pauses mark where sentences end.
+        snapWordsToPauses(words, silences);
+        cues = punctuateByPauses(groupWordsIntoCues(words, 32, CAPTION_SENTENCE_PAUSE_SEC), CAPTION_SENTENCE_PAUSE_SEC);
+      } else {
+        // Whole-recording transcription, resumable window by window, several windows at once.
+        cost.transcriptSource = 'WHISPER';
+        const windowSec = hosted ? HOSTED_WINDOW_SEC : WHISPER_WINDOW_SEC;
+        // Long recordings: only their strongest windows (loud, most replayed, chat bursts) are transcribed at all.
+        const budget = transcriptionBudget(durationSec, captioned);
+        const fullPlan = planTranscriptionWindows({ durationSec, windowSec, silences, peaks, replayPeaks,
+          chatPeaks: request.chatPeaks ?? [], share: budget.share, ...(budget.budget !== undefined ? { budget: budget.budget } : {}) });
+        if (budget.gated) cost.windowsGated = fullPlan.later.length;
+        // A first pass transcribes only the strongest stretches now; the rest when the recording comes back.
+        const ranked = budget.gated ? fullPlan.first : [...fullPlan.first, ...fullPlan.later];
+        const plan = request.firstPass && !hosted && firstPassWorthIt(ranked.length, processes)
+          ? { ...fullPlan, ...firstPassWindows(ranked, firstPassTopWindows(processes)) } : fullPlan;
+        if (plan !== fullPlan) partialRuns = contiguousRuns(plan.first);
+        cost.windowsSkipped = plan.skipped.length;
+        const done = savedWindows(await getJson('progress.json'), durationSec, windowSec);
+        const byWindow = new Map<number, TimedSpeechCue[]>();
+        for (const index of done) {
+          const saved = await getJson<{ cues: TimedSpeechCue[] }>(`windows/${index}.json`);
+          if (saved) byWindow.set(index, saved.cues);
+        }
+
+        // One language for the whole recording, detected on the window with the most speech.
+        if (!hosted && modelPath && spokenLanguage === 'auto' && plan.first.length) {
+          const sample = [...plan.first].sort((a, b) => plan.speech[b]! - plan.speech[a]!)[0]!;
+          const dir = await cutSpan('language', sample * windowSec, Math.min(30, durationSec - sample * windowSec));
+          cost.detectedLanguage = await detectSpokenLanguage(dir, 'span.wav', modelPath, signal);
+          if (cost.detectedLanguage) spokenLanguage = cost.detectedLanguage;
+          await rm(dir, { recursive: true, force: true });
+        }
+        scanModel = (spokenLanguage === 'en' && options.scanModelPathEn) || options.scanModelPath || modelPath;
+        timer.step('language');
+
+        // Progress writes are chained so an older write never lands after a newer one.
+        let progressWrite = Promise.resolve();
+        const transcribeWindow = async (index: number) => {
+          const started = Date.now();
+          const start = index * windowSec;
+          const length = Math.min(windowSec, durationSec - start);
+          const dir = await cutSpan(`w${index}`, start, length);
+          const local = silences.filter(s => s.endSec > start && s.startSec < start + length)
+            .map(s => ({ startSec: Math.max(0, s.startSec - start), endSec: Math.min(length, s.endSec - start) }));
+          const windowCues = (await transcribe('span.wav', length, false, { dir, threads, silences: local }))
+            .map(({ words: _words, ...cue }) => ({ ...cue, startSec: cue.startSec + start, endSec: cue.endSec + start }));
+          await rm(dir, { recursive: true, force: true });
+          await put(`windows/${index}.json`, JSON.stringify({ cues: windowCues }));
+          await windowDone(index, windowCues);
+          windowMs.push(Date.now() - started);
+        };
+        const windowDone = async (index: number, list: TimedSpeechCue[]) => {
+          byWindow.set(index, list);
+          const saved = JSON.stringify({ durationSec, windowSec, done: [...byWindow.keys()].sort((a, b) => a - b) });
+          progressWrite = progressWrite.then(() => put('progress.json', saved));
+          await progressWrite;
+          // Transcription is most of the scan: 10-90 %.
+          progress(0.1 + 0.8 * Math.min(1, byWindow.size / Math.max(1, plan.first.length + plan.later.length)));
+        };
+        // Idle workers help with long recordings: they fetch each window's audio from the platform themselves
+        // (shared-scan.ts). Only local whisper, and only media they can cut a window from.
+        const media = options.prisma && !hosted && modelPath
+          ? shareableMedia({ mp4Url: audioSource?.ext === 'm4a' ? audioSource.url : null, hlsUrl: hlsAudio }, offsetSec) : null;
+        if (media) {
+          const scanPlan: ScanPlan = { windowSec, durationSec, language: spokenLanguage, media, silences };
+          await put('scan-plan.json', JSON.stringify(scanPlan));
+        }
+        const transcribeWindows = (indices: number[]) => media
+          ? shareScan({
+            prisma: options.prisma!, key: prefix, indices, done: new Set(byWindow.keys()), lanes: processes, signal,
+            transcribe: transcribeWindow,
+            load: async (index) => {
+              const saved = await getJson<{ cues: TimedSpeechCue[] }>(`windows/${index}.json`);
+              if (!saved) throw new Error('A shared scan window is missing');
+              cost.windowsHelped = (cost.windowsHelped ?? 0) + 1;
+              await windowDone(index, saved.cues);
+            },
+          })
+          : runPool(indices.filter(i => !byWindow.has(i)), processes, transcribeWindow);
+        const collect = () => [...byWindow.entries()].sort(([a], [b]) => a - b).flatMap(([, list]) => list);
+        await transcribeWindows(plan.first);
+        // Only when a partial scan was asked for: widen it if it holds too few moments. A gated long recording
+        // is never widened: its budget is the point.
+        if (plan.later.length && !partialRuns && !budget.gated) {
+          const wanted = Math.ceil(durationSec / 600) * Math.max(1, Math.min(5, request.candidatePool ?? 1));
+          const found = selectHighlights({
+            durationSec, cues: collect(), beats: [...beats].sort((a, b) => a - b), peaks, scenes: [], pauses: silences,
+          }, request.score, wanted).length;
+          if (found < wanted) await transcribeWindows(plan.later);
+        }
+        cost.windowsTranscribed = byWindow.size;
+        // Windows saved by earlier builds can hold lines that overlap or run past the recording, which the
+        // clip step refuses ("Invalid timed speech cue"): keep them in order and inside the recording.
+        cues = orderedCues(collect(), durationSec);
+      }
+      timer.step('transcribe');
+
+      // 3b. Speaker labels per window, on the final lines, several windows at once.
+      const labelledParts = await runPool(signalWindows, processes, async (start) => {
+        const end = Math.min(durationSec, start + SIGNAL_WINDOW_SEC);
+        const spanCues = cues.filter(cue => cue.startSec >= start && cue.startSec < end);
+        if (!spanCues.length) return [] as TimedSpeechCue[];
+        const scope = `w${start / SIGNAL_WINDOW_SEC}`;
+        const dir = await cutSpan(`d${start / SIGNAL_WINDOW_SEC}`, start, end - start);
+        const relative = spanCues.map(cue => ({ ...cue, startSec: cue.startSec - start, endSec: Math.min(end, cue.endSec) - start }));
+        const diarized = await diarizeCues(dir, 'span.wav', relative, scope, signal);
+        await rm(dir, { recursive: true, force: true });
+        return diarized.map((cue, i) => ({ ...spanCues[i]!, ...(cue.speaker ? { speaker: cue.speaker } : {}) }));
+      });
+      const labelled: TimedSpeechCue[] = labelledParts.flat();
+      timer.step('diarize');
+      progress(0.95);
+
+      // 4. Pick moments: the LLM when configured; the rules otherwise, or if the LLM fails or finds nothing.
+      // Measured pauses travel with the manifest so every clip edge lands in real silence (padToPauses).
+      const manifest = { durationSec, cues: labelled, beats: beats.sort((a, b) => a - b), peaks, scenes: [] as number[], pauses: silences };
+      const pool = Math.max(1, Math.min(5, request.candidatePool ?? 1));
+      const poolLimit = Math.ceil(durationSec / 600) * pool;
+      let candidates: SelectedHighlight[] = [];
+      // The discovery cascade (DISCOVERY_CASCADE=on): topic segments, a wide candidate pool, a judged shortlist,
+      // context-aware deep evaluation and a pairwise tournament. Falls back to the steps below if it finds nothing.
+      if (cascadeEnabled() && labelled.length && !partialRuns) {
+        try {
+          let reactions: number[] = [];
+          const events = audioEventsConfig();
+          if (events) {
+            try {
+              reactions = audioEventPeaks(await detectAudioEvents(join(directory, audio), events));
+              cost.audioEventPeaks = reactions.length;
+            } catch (error) {
+              if (signal.aborted) throw error;
+              console.warn('Audio events unavailable', error instanceof Error ? error.message : 'unknown');
+            }
+          }
+          const result = await discoverHighlights({
+            cues: labelled, durationSec, pauses: silences, band: discoveryBand(), score: request.score,
+            markers: { loud: peaks, replayed: replayPeaks, reactions, chat: request.chatPeaks ?? [] },
+            tier: discoveryTierFor(request.planTier), judge: getJudgeConfig(), prices: modelPrices(), maxResults: poolLimit, signal,
+          });
+          cost.discovery = result.cost;
+          for (const m of result.cost.models) { cost.llmInputTokens += m.inputTokens; cost.llmOutputTokens += m.outputTokens; }
+          if (result.highlights.length) { candidates = result.highlights; cost.rankedBy = 'CASCADE'; }
+        } catch (error) {
+          if (signal.aborted) throw error;
+          console.warn('Discovery cascade unavailable; using the standard ranking', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+      // A first pass ranks by the rules: the model would read lines from stretches far apart as one transcript.
+      if (!candidates.length && llm && labelled.length && !partialRuns) {
+        try {
+          const ranking = await rankWithLlm(llm, {
+            cues: labelled, durationSec, title: request.title, markers: { loud: peaks, replayed: replayPeaks },
+            requiredTopics: request.requiredTopics, bannedKeywords: request.bannedKeywords, signal, pool,
+          });
+          cost.llmInputTokens = ranking.inputTokens;
+          cost.llmOutputTokens = ranking.outputTokens;
+          candidates = picksToHighlights(ranking.picks, labelled, durationSec, request.score, peaks, 50, poolLimit);
+          if (candidates.length) cost.rankedBy = 'LLM';
+        } catch (error) {
+          if (signal.aborted) throw error;
+          console.warn('LLM ranking unavailable; using rule-based ranking', error instanceof Error ? error.message : 'unknown');
+        }
+      }
+      if (!candidates.length) {
+        candidates = partialRuns
+          // One moment per transcribed stretch, chosen from that stretch's lines only, so it never spans untranscribed audio.
+          ? bestPerStretch(partialRuns, WHISPER_WINDOW_SEC, durationSec, (from, to) => selectHighlights({
+            ...manifest, cues: labelled.filter(cue => cue.startSec >= from && cue.endSec <= to),
+          }, request.score, 1)[0])
+          : selectHighlights(manifest, request.score, poolLimit);
+      }
+      if (partialRuns) cost.firstPassWindows = partialRuns.flat().length;
+      timer.step('rank');
+
+      // 5. Exact sentence edges from a short, precise transcript around each moment. Only the strongest
+      // candidates are worth it (about one more than the clips the recording will get); the others keep their
+      // coarse edges. Their precise transcripts are made in parallel, several whisper processes at once (one
+      // after another this took 369 s for 23 candidates on a 20-minute part); deciding the edges stays in order.
+      const refineCount = Math.min(candidates.length, Math.ceil(durationSec / 600) + 1);
+      const toRefine = new Set([...candidates.keys()].sort((a, b) => candidates[b]!.rank - candidates[a]!.rank).slice(0, refineCount));
+      const preciseSpeech = new Map<number, { absolute: TimedSpeechCue[]; localPauses: { startSec: number; endSec: number }[] }>();
+      if (cost.transcriptSource !== 'WHISPER') {
+        await runPool([...toRefine], processes, async (index) => {
+          const candidate = candidates[index]!;
+          const from = Math.max(0, candidate.startSec - REFINE_CONTEXT_SEC);
+          const to = Math.min(durationSec, candidate.endSec + REFINE_CONTEXT_SEC);
+          const dir = join(directory, `r${index}`);
+          await mkdir(dir, { recursive: true });
+          await extract(from, to - from, join(`r${index}`, 'refine.m4a'), audio);
+          // Short pauses too (0.1 s): the whole-recording scan only keeps pauses of 0.3 s and longer, and
+          // a clip must not open on the tail of the previous word even when the speaker barely paused.
+          const { stderr: refineLog } = await run('ffmpeg', ['-hide_banner', '-i', 'refine.m4a', '-vn',
+            '-af', 'silencedetect=n=-35dB:d=0.1', '-f', 'null', '-'], { cwd: dir, timeout: 120_000, maxBuffer: 4 * 1024 * 1024, signal });
+          const localPauses = readSilences(refineLog, to - from).map(p => ({ startSec: p.startSec + from, endSec: p.endSec + from }));
+          const precise = await transcribe('refine.m4a', to - from, true, { dir, threads });
+          cost.candidatesRefined++;
+          const diarized = await diarizeCues(dir, 'refine.m4a', precise.map(({ words: _w, ...cue }) => cue), `r${index}`, signal);
+          // Word times travel with the moment, so the clip's captions can reuse them instead of transcribing again.
+          const absolute = diarized.map((cue, i) => ({
+            ...cue, startSec: cue.startSec + from, endSec: cue.endSec + from,
+            ...(precise[i]?.words ? { words: precise[i]!.words!.map((word) => ({ ...word, startSec: word.startSec + from, endSec: word.endSec + from })) } : {}),
+          }));
+          await rm(dir, { recursive: true, force: true });
+          preciseSpeech.set(index, { absolute, localPauses });
+        });
+      }
+      // The precise words of a refined moment, with the model that heard them (only a local whisper model, so the
+      // render can tell it would hear the same thing).
+      const speechOf = (absolute: TimedSpeechCue[], startSec: number, endSec: number) => asr || !modelPath ? {} : {
+        speech: absolute.filter(cue => cue.endSec > startSec && cue.startSec < endSec), speechModel: basename(modelPath),
+      };
+      const highlights: SelectedHighlight[] = [];
+      for (const [index, candidate] of candidates.entries()) {
+        // Model picks arrive as bare line ranges: they reach back to their setup and on to their payoff
+        // (never into a neighbouring pick), then get real pauses. Rule picks already had this in selectHighlights.
+        const coarse = cost.rankedBy === 'LLM'
+          ? padToPauses(extendForContext(candidate, labelled, durationSec, {
+            maxSec: 59, notBefore: highlights.at(-1)?.endSec, notAfter: candidates[index + 1]?.startSec,
+          }), labelled, durationSec, silences)
+          : candidate;
+        const precise = preciseSpeech.get(index);
+        if (!precise) { highlights.push(coarse); continue; }
+        const { absolute, localPauses } = precise;
+        let refined: SelectedHighlight | null | undefined;
+        if (cost.rankedBy !== 'RULES') {
+          // Keep the model's moment; move only its edges onto whole sentences.
+          const range = snapToSentences(absolute, candidate.startSec, candidate.endSec);
+          if (range) {
+            const startSec = range[0]!.startSec;
+            refined = padToPauses({
+              ...candidate, startSec, endSec: range.at(-1)!.endSec, transcript: range.map(cue => cue.text.trim()).join(' '),
+              cues: range.map(cue => ({ ...cue, startSec: cue.startSec - startSec, endSec: cue.endSec - startSec })),
+            }, absolute, durationSec, localPauses);
+          }
+        } else {
+          const best = selectHighlight(absolute, request.score, manifest.beats, durationSec);
+          refined = best && padToPauses({ ...best, contentType: candidate.contentType }, absolute, durationSec, localPauses);
+        }
+        // Keep the coarse candidate if refinement found nothing, fails compliance, or drifted onto another clip.
+        const collides = !!refined && [...highlights, ...candidates.slice(index + 1)]
+          .some(other => refined!.startSec < other.endSec && other.startSec < refined!.endSec);
+        highlights.push(refined && !collides && request.score(refined.transcript)
+          // Refining moves only the edges: the moment keeps its rank (the rule pass scores on another scale, and refined
+          // moments then lost to unrefined ones when a workspace picked its clips).
+          ? { ...refined, rank: candidate.rank, ...speechOf(absolute, refined.startSec, refined.endSec) } : coarse);
+      }
+      // Every moment's "makes sense alone" grade and its reason, from its final edges.
+      highlights.splice(0, highlights.length, ...highlights.map((highlight) => withFlow(highlight, labelled)));
+      timer.step('refine');
+
+      cost.wallSec = Math.round((Date.now() - started) / 1000);
+      const output = segment
+        ? shiftManifestToRecording(manifest, highlights, offsetSec, recordingSec)
+        : { manifest, highlights };
+      await put('transcript.json', JSON.stringify({
+        ...output.manifest, source: cost.transcriptSource, mediaUrl: request.videoUrl, highlights: output.highlights, cost,
+        ...(segment ? { segment } : {}),
+      }));
+      timer.step('write');
+      recordStages('analysis', timer.steps);
+      console.info(JSON.stringify({
+        level: 'info', event: 'ANALYSIS_STEPS', platform: request.platform, durationSec, source: cost.transcriptSource,
+        rankedBy: cost.rankedBy, realtimeFactor: realtimeFactor(durationSec, Date.now() - started), ms: timer.steps,
+        windows: windowMs.length, slowestWindowMs: windowMs.length ? Math.max(...windowMs) : null,
+      }));
+      return { status: 'READY', cost, ...(partialRuns ? { partial: true } : {}) };
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  };
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@clip-network/api",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "prisma generate && tsc -p tsconfig.json",
+    "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@clip-network/clip-engine": "workspace:*",
+    "@clip-network/shared": "workspace:*",
+    "@fastify/cors": "^11.4.3",
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "fastify": "^5.2.0"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0",
+    "@prisma/adapter-better-sqlite3": "^7.10.1",
+    "prisma": "^7.10.1",
+    "tsx": "^4.19.2"
+  }
+}

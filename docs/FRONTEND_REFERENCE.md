@@ -1,0 +1,273 @@
+# Frontend reference: premium clipping-app patterns, in Clip Network's own theme
+
+Working notes for any engineer or agent changing the web app (`apps/web`). They record which interface
+patterns we take from the leading clipping product (OpusClip, studied from screenshots of a logged-in
+account supplied by the product owner on 2026-11-26) and how each one maps onto Clip Network. Use the
+patterns, never the material: **no copied code, wording, logos, illustrations, demo projects or colours.**
+Clip Network keeps its own palette (near-black with a lime accent in dark mode, warm off-white in light
+mode), its own copy rules (plain English, see `docs/BUILD_PLAN.md` "How to work in this repository") and
+its own product shape (creators are tagged once and every new broadcast is clipped and posted
+automatically; the reference product is upload-first).
+
+Status of the live inspection: the owner's logged-in browser could not be reached (Claude in Chrome was not
+connected; the owner uses Brave). Everything below comes from eight full-page screenshots: home, projects,
+a project's clip grid, brand kit, asset library, calendar, analytics, and the social-account dialog. When a
+browser is connected, extend the "Measurements" section with computed values; do not change account data.
+
+## 1. What makes it feel premium (the transferable part)
+
+1. **One dark canvas, few surfaces.** Page background near-black; cards one step lighter; controls one step
+   lighter again. Borders are barely visible or absent; separation comes from surface brightness and
+   space, not lines.
+2. **Big quiet type, small dense labels.** Page titles about 28-32 px semibold; section titles about 16-17 px
+   in muted grey; body and labels 13-14 px. Very few weights (regular and semibold).
+3. **Generous radii.** Cards and panels about 12-16 px; tiles and thumbnails about 10-12 px; buttons
+   8-10 px or pill-shaped. Nothing is sharp-cornered.
+4. **Media first.** Lists of things with video are grids of thumbnails (16:9 for sources, 9:16 for clips),
+   with an overlay chip for length and one strong number (the score) under the clip.
+5. **One obvious action per screen.** Home is a single paste-a-link box with one bright button. Secondary
+   actions are ghost buttons or icon buttons.
+6. **Navigation by workflow, not by data type.** A narrow left rail with two short groups ("Create" and
+   "Post" in the reference), icons plus words when expanded, account switcher and credits at the top,
+   help and docs at the bottom.
+7. **Empty states are invitations.** Dashed tiles with a plus ("Upload new video", "Add"), never a bare
+   "No data".
+8. **Live preview beside settings.** The brand kit shows a phone-sized 9:16 preview that stays in view
+   while the settings column scrolls, with ratio switches above it.
+9. **Promises kept small.** Unfinished areas show a blurred placeholder with one honest pill ("coming
+   soon"). Clip Network's rule is stricter: we show real empty states and never fake numbers.
+
+## 2. Screen by screen: reference pattern, our equivalent, status
+
+| Reference screen | Pattern | Clip Network page | Status (2026-11-26) |
+|---|---|---|---|
+| Home | Centered panel: tabs, one link input with bright "get clips" button, upload options, recipe chips, demo rows | Dashboard (`app/dashboard`): `QuickStart` paste box ("Clip a creator", channel link, "Start clipping") at the top, then `SetupChecklist`, pipeline, stats | Done: paste box, checklist. Not done: recipe chips, demo projects (we have none to show honestly) |
+| My projects | Grid of source cards (16:9 thumbnail, title, "N clips"), dashed "Upload" tile, storage meter | Livestreams (`app/livestreams`): recordings as 16:9 cards with status badge, length chip, "n of m clips ready", "See N clips" / "Clip this recording" | Done |
+| Project clip grid | 9:16 clip cards, big score (colour by strength), schedule and download icons, title, sorted by score; grid/list toggle; filter; search by keyword | Clip library with `?recording=<id>` renders `components/clips/RecordingClipGrid` (score from `Highlight.totalScore`, green 80+, amber 60+) | Done: grid, score, schedule link (`#where-it-posts`), download. Not done: keyword search inside a recording, favourites, thumbs feedback |
+| Brand kit | Settings column of collapsible cards (logos, caption style, headline, layout per ratio, intro/outro, music) + sticky 9:16 preview with ratio switch | Editing styles (`app/settings/styles`): sections for captions, sound and music, colour and grade, zooms, pauses and cuts, cutaway shots, graphics; preview in a sticky right column on large screens | Done: sticky preview. Not done: collapsible section cards, ratio switch (we render 9:16 only), headline style picker |
+| Asset library | Storage meter, word lists (censored words, brand vocabulary), fonts, media tabs (all/images/videos/audio), dashed upload tile | Media library (`app/settings/media`): tabs for music, sound effects, cutaway footage, upload form with licence note and rights checkbox | Done. Not done: storage meter, fonts, brand vocabulary (could feed the transcript prompt), drag-and-drop tile |
+| Calendar | Month grid, today highlighted, "+" on hover in a day, "Schedule post" and "Upload local video" buttons, time zone chip | Calendar (`app/calendar`): month and week, drag to move, side panel | Exists. Not done: "+" in a day cell to schedule an approved clip, time-zone chip in the header |
+| Analytics | Date-range menu, platform filter, chart area | Analytics (`app/analytics`): filters, honest totals, CSV | Exists |
+| Social accounts | Modal list with platform filter and one "Add account" button | Social accounts page | Exists as a page; a modal launcher from Publishing/Calendar would save a navigation |
+
+## 3. Clip Network design tokens (what to use)
+
+Defined in `apps/web/src/app/globals.css` (HSL triplets used as `hsl(var(--x))`), Tailwind maps them in
+`apps/web/tailwind.config.*`.
+
+- Dark (default theme, `AuthProvider` defaults to dark): background `240 6% 6%`, card `240 5% 9.5%`,
+  secondary/raised `240 4% 14%`, muted `240 4% 12.5%`, border `240 4% 15%`, input `240 4% 19%`,
+  foreground `0 0% 97%`, muted text `240 5% 60%`, **primary and accent lime `72 100% 50%`** with
+  near-black text on it. Success `142 72% 46%`, warning `38 95% 54%`, destructive `348 90% 64%`.
+- Light: warm off-white `40 23% 97%`, white cards, near-black primary, olive accent `72 80% 42%`.
+- Radius: `--radius: 0.375rem` (Tailwind `rounded-lg` = 6 px, `rounded-md` = 4 px, `rounded-xl` = 10 px). Tool-sharp; soft 14 px pills read as template UI.
+- Type: `font-display` for headings. Page title `text-lg sm:text-xl` in `AppShell` (consider 2xl for
+  hub pages such as Home and Livestreams). Labels 11-13 px.
+- Scores: green `text-emerald-500` at 80+, amber at 60-79, muted below (see `RecordingClipGrid`).
+- Contrast: every token pair above was chosen for at least 4.5:1 on its surface; keep that when adding.
+
+## 4. Navigation (implemented)
+
+Superseded on 2026-12-02 by the distribution-first rail in section 8. The owner's rule still holds: keep
+the rail short so new people are not overwhelmed. Do not add a top-level item without removing one; link
+new pages from the page where people need them. Active item: raised surface, foreground text and a lime
+icon (`aria-current`). Group labels are sentence case, 11 px, muted.
+
+## 4b. Clip list for one recording (implemented)
+
+`/clips?recording=<id>` renders `components/clips/RecordingClipGrid` with a List/Grid switch and an order
+menu (best first, or as in the recording). The list row is the money screen: big score out of 100 with
+the kind of moment, up to four quality grades (A+ to D from `Highlight.scoresJson`, labels from
+`lib/scoring.ts`; hover or focus a grade for its meaning, its score and why the moment was picked), a 9:16
+preview that plays inline, the model's reason, and actions: **Approve and post** (posts to every routed
+account), Schedule, Edit, Download. Grid cards keep the score, schedule and download.
+
+## 5. The core workflow the UI must make obvious
+
+1. Paste a creator's channel link (Home or New clip): the creator is tagged, the channel scanned, the
+   newest broadcast queued. Older broadcasts appear under Livestreams as "Not clipped" with "Clip this
+   recording".
+2. Connect where clips post (Social accounts) and add one posting rule per account (Posting rules). A clip
+   then goes to every routed account at once.
+3. Clips appear on the recording's card ("n of m clips ready") and in the Approval queue.
+4. Approve (one by one, in bulk, or let Autopilot approve): posts go out together, or at a scheduled time
+   from the clip page or the calendar.
+5. Results come back in Analytics.
+
+`components/SetupChecklist.tsx` walks a new workspace through steps 1-4 and disappears when done.
+
+## 5b. Style gallery (reference screenshot, not built yet)
+
+The reference's editor home shows a headline, two large action tiles (add footage, add a reference) and
+below them **"Choose a style"**: category tabs (All, Gaming, Bold, Polished, Minimal, Business, Motivational,
+Educational, Entertainment, Lifestyle) over a 4-column grid of 9:16 example videos that show each style in
+use. For Clip Network this maps to the Editing styles page: show the ten built-in styles (and the
+workspace's own) as 9:16 cards that play a short sample rendered with that style, filtered by category
+tabs, with "Use this style" on hover. The samples must be our own renders (for example from a public-domain
+or owned recording), never other creators' videos.
+
+## 6. Next steps, in order of value
+
+1. Style gallery as described in 5b.
+2. Collapsible section cards in Editing styles with a 9:16 / 1:1 / 16:9 ratio switch on the preview
+   (renders exist only for 9:16 today; the switch should say so until other ratios render).
+2. "Schedule" from the clip grid straight into a time picker (today it links to the clip page).
+3. Keyword search inside a recording's clips (transcript text is on each clip).
+4. A "+" in calendar day cells to schedule an approved clip on that day.
+5. Storage meter on the Media library (sum of `MediaAsset.sizeBytes`).
+6. Larger page titles on hub pages and a consistent page header (title, one line of help, one primary
+   action on the right).
+
+## 7. Measurements (live session, 2026-12-02)
+
+Read from computed styles on the reference's home, calendar, analytics and projects pages in the owner's
+logged-in browser at 1920 px wide. Nothing was clicked or changed. These numbers describe the *system*
+(how many sizes, how much contrast, how fast); our values stay our own.
+
+| Property | Reference (measured) | What it tells us | Clip Network |
+|---|---|---|---|
+| Typeface | One family for everything (a geometric grotesk) | One voice, no display/body split | Archivo (width 108%) for headings, IBM Plex Sans for body, IBM Plex Mono for timecodes and metadata (changed 2026-12-04, see section 11) |
+| Type ramp | Body and labels 14/20 medium (most text), small 12/15-16, section 16/20-24, card title 18/22 semibold | Almost all text is 14 px; hierarchy comes from weight and grey, not size | Body 14 px, labels 12 px, card titles 16-18 px semibold, page titles 24 px. Avoid 13 px and 15 px |
+| Weights | 400, 500, 600 only; 500 is the default for UI text | Medium-weight UI text reads crisper on near-black | Use 500 for nav, buttons, chips; 400 for paragraphs; 600 for titles |
+| Text greys | White 98%, then white at 70%, then 50% | Three steps of one colour, not many greys | foreground, `text-foreground/70`, `text-muted-foreground` |
+| Surfaces | Page near-black; panels about 10% and 18% white; overlays white at 10% | Separation by brightness, not borders | background, card, secondary; `bg-white/5`-`/10` for chips on media |
+| Borders | 1 px, zinc-800 class or white at 10-22% | Hairlines only where surfaces touch | `border-border` (240 4% 15%) |
+| Radius | 10 px controls and cards (most), full pill for primary buttons and chips, 24 px large panels, 16 px for the main input | Two everyday radii plus pill | `rounded-md` (12 px) controls and cards, `rounded-full` buttons and chips, `rounded-2xl` hero panels |
+| Button heights | 38 px (most), 32 px compact, 48 px hero, 56 px main input | Three sizes | `h-8`, `h-9`/`h-10`, `h-12`; main input 56 px |
+| Gaps | 8 px most, then 6, 4, 16, 12, 24, 32 | A 4 px grid, small inside components, large between sections | `gap-2` inside, `gap-4`/`gap-6` between groups, `gap-8` between sections |
+| Shadows | None | Depth is surface colour only | No shadows on dark; one soft shadow allowed for popovers |
+| Motion | colour/background/border 150 ms `cubic-bezier(0.4, 0, 0.2, 1)`; layout 300 ms | Fast for state, slower for space | `duration-150 ease-out` for state, `duration-300` for the rail and drawers; always `motion-reduce:transition-none` |
+| Sidebar | 224 px open, collapsible to icons; top bar 60 px | Short rail, quiet header | 56 px rail opening to 232 px, 56 px header |
+| Content width | 1100 px max | Reading width on very wide screens | `max-w-6xl` (1152 px) for hub pages; tables may go wider |
+| Navigation | Groups "Create" (home, projects, brand template, assets) then "Post" (calendar, analytics, social accounts); labs, API, learning, help at the bottom | Posting is the second half of their product | See section 8: distribution is our first half, not our second |
+
+## 8. Distribution first: how Clip Network differs
+
+The reference is a clip *maker* that can also post. Clip Network is a clip *distribution network*: the
+clip is the unit, the internet is the product. A creator tags a channel once; every new broadcast becomes
+ranked clips; approved clips go out to every routed account, on schedule, and the results come back. So
+the design system borrows the reference's restraint and changes what it is restrained *about*.
+
+**Principles**
+
+1. **Every clip shows where it is going.** Wherever a clip appears (row, card, detail), show its
+   destination state next to its score: not routed, waiting for approval, scheduled (time and accounts),
+   posted (accounts, first numbers), failed (one reason, one fix). A clip with no destination is
+   unfinished work, and the UI says so.
+2. **The pipeline reads left to right.** Sources, then clips, then distribution, then results. Navigation,
+   the setup checklist and the home page follow that order, and the header's pipeline chip names the
+   stage that needs attention.
+3. **Distribution is a first-class group, not settings.** Approval queue, calendar, social accounts,
+   campaigns and analytics sit together under **Distribute**. Posting rules live inside Social accounts,
+   where the accounts are.
+4. **One primary action per screen, and it moves the clip forward.** Home: paste a link. Clip: approve
+   and post. Approval queue: approve selected. Calendar: schedule. Never two lime buttons on one screen.
+5. **Numbers we can stand behind.** Scores, views and counts are real or absent. Empty states invite the
+   next step ("Connect an account to post here"); they never show sample figures as if they were yours.
+6. **Brand is a guarantee, not decoration.** The brand check runs before anything posts; its result
+   (passed, needs review, failed) uses the shared status colours everywhere.
+7. **Our identity, always.** Near-black with acid lime in dark mode, warm off-white with olive in light
+   mode, Archivo plus IBM Plex Sans and Plex Mono, our own copy. Patterns may be familiar; logos, wording, illustrations,
+   demo footage and colours are never taken from another product.
+
+**The clip-to-internet flow (walked end to end in the reference on 2026-12-04, then matched here)**
+
+| Step | Reference | Clip Network |
+|---|---|---|
+| 1. Start | Paste a link on Home; a settings page follows (model, genre, length, prompt, timeframe, template), then "Get clips" | Paste a replay or channel link on Home; style chips sit under the box and it starts at once (no second page). A channel keeps clipping every new broadcast |
+| 2. Pick | Ranked list: score, four grades, preview, transcript, search by keyword | Same shape (`ClipRow`), search by moment, sort by score or timeline |
+| 3. Send | "Publish on Social" per clip opens a dialog: accounts, caption, time | **Post to accounts** (`components/clips/PostClipDialog.tsx`): tick connected accounts (all ticked by default), caption, now or a set time, optionally route the creator's future clips there. Approves the clip in the same click when it is waiting for review. API: `POST /api/v1/clips/:clipId/posts` |
+| 4. Schedule from the calendar | "Schedule post" picks a project, then a clip | Calendar keeps drag to move; a "+" in a day cell is still on the list (section 6) |
+| 5. Accounts | Modal list with "Add account" | Social accounts page; the post dialog links to it and returns to the clip after connecting |
+
+Rules the row follows: with posts already set by a posting rule, the main button is **Approve & post** (one click, every routed account). With nowhere set, it is **Approve & post…** (or **Post to accounts** once approved) and opens the dialog, because approving alone would send the clip nowhere. "Post or schedule" is always there as the second action.
+
+**Navigation (implemented in `components/layout/AppSidebar.tsx`)**
+
+- **Create:** Home, Creators, Livestreams, Recordings, Clips, Editing styles (cutting by hand is under Clips, New clip)
+- **Distribute:** Approval queue, Calendar, Social accounts, Campaigns, Analytics
+- Bottom: Settings, Help (and Admin for staff)
+- **Account menu** (the workspace card at the top): who is signed in, Workspace settings, Invite teammates, Documentation, theme, Log out
+- Media library and Team are tabs inside Settings. The rail must fit a 600px-tall window without scrolling: add a new entry only if it is used every day, otherwise put it in Settings or the account menu.
+
+**Status colours (one meaning each, from `components/ui/status-badge.tsx`)**: success = posted,
+connected, passed; warning = waiting, pending, needs review; info = scheduled, rendering; danger = failed,
+sign in again; neutral = draft, zero counts. Lime is never a status colour; it is reserved for the primary
+action and the active navigation item.
+
+## 9. Page pattern (applied to every app page, 2026-12-04)
+
+The sidebar rule (keep what is used daily, move the rest one click away) applies to pages too. Each page
+answers "what needs me here, and what is the one step forward?" before anything else.
+
+1. **Header:** title on the left, the page's one primary action on the right (AppShell `actions`), verb
+   plus noun ("New clip", "Add creator", "Connect an account"). At most one quieter secondary button.
+2. **Main work first:** the list, queue or calendar starts near the top at 1440x900. No tall intro blocks;
+   filters sit in one compact row, rare filters and settings behind a disclosure or a Settings tab.
+3. **Problems live at the row:** a signed-out account, a channel that could not be checked or a failed
+   post shows its fix button on its own row, not in a banner far away.
+4. **Empty states always move forward:** use `components/ui/empty-state.tsx` (icon, what appears here,
+   why it is worth it, one primary button, optional quiet second). Never a bare "nothing here".
+5. **Home is the inbox:** paste box, then **Needs you** (`components/home/NeedsYou.tsx`: failed posts,
+   accounts to sign in again, channels that could not be checked, clips ready for approval, posts going
+   out in the next 24 hours, each with its button; one calm line when nothing waits), the setup checklist,
+   number tiles that each open the page that moves them, top clip, pipeline and recent recordings. The views
+   chart and "what is working" insights live on Analytics only.
+6. **Honest CTAs:** no fake urgency, countdowns, invented numbers or testimonials. A retention loop comes
+   from showing finished work and the next real step, not from pressure.
+
+## 10. Landing page (`app/page.tsx`, 2026-12-04)
+
+Structure studied on four public home pages (a clipping tool, a social scheduler, a video editor and an
+issue tracker); only patterns were taken, never wording, images or claims.
+
+- **Hero:** a short promise (six words), one sentence on what happens, the paste box as the only action,
+  then three plain facts under it (free tier, no card, nothing posts without approval). A real clip plays beside it.
+- **Order:** hero, proof strip, three steps (paste, approve, post everywhere), styles, product preview,
+  brand safety, creators and agencies, pricing, six questions, final call to action. Nine sections, about
+  6,500px at 1440 wide (it was eleven and 7,400px).
+- **The final call to action repeats the paste box**, so the last thing on the page is the first thing you can do.
+- **Phones:** once the hero box scrolls away, a slim bar at the bottom keeps "Get clips free" one tap away;
+  it hides over the final call to action.
+
+## 11. Anti-slop pass (2026-12-04)
+
+The UI read as generated: Inter plus Space Grotesk, neon lime on zinc black, 14 px rounded cards, an uppercase
+eyebrow over every heading, a wall of big lime numbers, dot pills and a glow behind the hero. Direction now:
+**broadcast control room**, technical and calm, with one recurring detail tied to video.
+
+- **Type:** Archivo headings (slightly expanded, tight), IBM Plex Sans body, IBM Plex Mono for timecodes,
+  counts and small labels (`app/layout.tsx`).
+- **Colour:** warmer near-black surfaces; lime is the on-air colour, only for the primary action and the
+  current marker. Ticks and icons in lists are muted, not lime.
+- **Shape:** 6 px base radius. No pills for decoration.
+- **Labels:** section markers are timecodes in mono (`00:01  How it works` on the landing page); app labels use
+  `font-mono text-[11px]` instead of uppercase tracking. Dense editor panels keep their small caps.
+- **Banned:** dot-pill eyebrows, glow or gradient backgrounds, big-number stat walls (facts go in a ruled spec
+  sheet), numbered step cards (steps sit on a ruler), disabled-looking primary buttons, headings that leave
+  one word on the last line (`text-balance`, wide enough containers).
+- Evidence for this pass: screenshots and `report.json` in `.playwright-mcp/design/` (not committed).
+
+## 12. Neon, dark and white; plain language (2026-12-04)
+The landing page now carries the product message in poster type, with the palette used in bands.
+
+- **Poster type (`.font-poster`, landing only):** Archivo condensed (76 % width), weight 800, capitals, tight
+  leading. Hero: "Streams in. Clips out. Posted everywhere." with the last line in lime italic. Section
+  headlines use it too. App pages keep sentence-case Archivo headings for scanning.
+- **Bands, in order:** dark hero, lime ticker (`Ticker`, `.animate-ticker`, still under reduced motion),
+  dark audience section, white "How it works" band (`bg-[hsl(40_23%_97%)]`, black type, lime only on the
+  first step marker), dark sections, solid lime closing call to action with black type and the paste box.
+- **Neon rules:** lime is a surface for one band at a time or the primary action; never lime text on white,
+  never glow, never two lime bands next to each other.
+- **No developer language anywhere, user side to admin.** Statuses go through `lib/humanize.ts`; raw API
+  errors are replaced by `friendlyError` / `apiRequest`. Admin labels live in
+  `components/admin/admin-labels.ts`; Connected services descriptions (`apps/api/src/platform-settings.ts`)
+  say what each service lets people do, then name provider-console terms in quotes only where staff must
+  find them. IDs show as "Reference ID".
+- **Light theme matches:** `--primary` is the same lime in both themes, always as a fill with black type.
+- **Hero look on every page** (`components/brand/Poster.tsx`): `PosterTitle` sets a heading in poster type with the last word on a lime highlight (lime type on dark); `Timecode` is the landing's timecode section label; `PosterMark` highlights one word inside a longer line. AppShell shows each page title as a big poster masthead; a small copy fades into the sticky header once the masthead scrolls under it. Auth, legal, docs, error, pricing and product headings use `PosterTitle`.
+- **Clip wall variants:** `HeroClipWall variant="hero"` (landing), `"panel"` (sign-in and sign-up side panel, three columns) and `"band"` (pricing and product heroes, text left and clips fading in on the right). Footage is free-licence stock; no on-page credit.
+- **Platform marks:** `PlatformIcon` and the landing use the real logos from `components/home/BrandLogo.tsx`, never lucide look-alikes. Each logo gets its own gradient id.
+  On light surfaces `.text-primary` turns deep olive (`hsl(78 90% 24%)`) so lime-coloured text stays readable;
+  on dark surfaces inside the light theme use the literal lime. The hero's last line is a lime highlight in
+  light and lime text in dark; the "How it works" band is warm grey in light and off-white in dark.

@@ -1,0 +1,389 @@
+# Docker's default json-file log driver never rotates; cap every container at 5 x 10 MB.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  # Images are pinned to exact releases (and digests where the registry is a community mirror) so a
+  # redeploy never silently pulls a new major or a re-pushed tag. Bump them deliberately.
+  postgres:
+    image: postgres:16.16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: ${POSTGRES_MEM_LIMIT:-2g}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-clipnetwork}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-clipnetwork}
+    shm_size: 256mb
+    # Every API and worker process holds a fixed pool (DATABASE_POOL_SIZE, apps/api/src/db.ts): keep
+    # API replicas x 10 + workers x (WORKER_CONCURRENCY x 2 + 4) under this, with a few spare for migrations.
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-200}"]
+    # On both networks: the API, web and nginx use "default"; the worker reaches only Postgres on "worker".
+    networks:
+      - default
+      - worker
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clipnetwork} -d ${POSTGRES_DB:-clipnetwork}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Media (sources, rendered clips) lives in Cloudflare R2 by default: see the S3_* settings in
+  # .env.production and "File storage" in the deployment guide.
+  #
+  # Beta option, STORAGE=local-minio: media stays on this server's disk in MinIO instead. Only started
+  # with the local-storage profile (deploy scripts add it). It listens on 127.0.0.1 only; Caddy sends
+  # https://<domain>/<bucket>/... to it, so S3_ENDPOINT is the app's own https origin.
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z
+    profiles: [local-storage]
+    command: server /data
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: ${MINIO_MEM_LIMIT:-512m}
+    ports:
+      - "127.0.0.1:9000:9000"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+      MINIO_API_CORS_ALLOW_ORIGIN: ${PUBLIC_APP_URL:?PUBLIC_APP_URL is required}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  api:
+    # Fixed image names let deploy/deploy.sh keep the previous build as :previous for deploy/rollback.sh.
+    image: clip-network-api:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: api
+      args:
+        PRISMA_SCHEMA: prisma/schema.postgresql.prisma
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: ${API_MEM_LIMIT:-1g}
+    # One Node process uses one core (about 2,000 signed-in requests/s measured); add replicas for more. nginx
+    # spreads requests over them, and each runs the same idempotent `migrate deploy` (Prisma takes a lock).
+    deploy:
+      replicas: ${API_REPLICAS:-1}
+    command: ["sh", "-ec", "cd /app/apps/api && node node_modules/prisma/build/index.js migrate deploy --schema=prisma/schema.postgresql.prisma && exec node dist/index.js"]
+    environment:
+      NODE_ENV: production
+      PORT: 4100
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      AUTO_PUBLISH_DISABLED: ${AUTO_PUBLISH_DISABLED:-false}
+      # The sample projects new workspaces can try (scripts/seed-demo.ts prints it). Empty hides them.
+      DEMO_WORKSPACE_ID: ${DEMO_WORKSPACE_ID:-}
+      # Super admins need two-step sign-in (production default). Empty keeps the default.
+      REQUIRE_ADMIN_2FA: ${REQUIRE_ADMIN_2FA:-}
+      # For the worker replica suggestion on /api/v1/admin/queue (`scaling`).
+      WORKER_CONCURRENCY: ${JOB_WORKER_CONCURRENCY:-${WORKER_CONCURRENCY:-2}}
+      QUEUE_TARGET_DRAIN_SEC: ${QUEUE_TARGET_DRAIN_SEC:-600}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:?PUBLIC_APP_URL is required}
+      # Public origin of the API (same domain as the app; nginx serves /api). Used for the Paddle webhook URL.
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-${PUBLIC_APP_URL}}
+      # Private beta: "on" makes sign-up invite-only and shows the waitlist form.
+      WAITLIST_MODE: ${WAITLIST_MODE:-on}
+      # Caddy and nginx sit in front of the API.
+      TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-2}
+      X_CLIENT_ID: ${X_CLIENT_ID:-}
+      X_CLIENT_SECRET: ${X_CLIENT_SECRET:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?ENCRYPTION_MASTER_KEY is required}
+      PADDLE_API_KEY: ${PADDLE_API_KEY:-}
+      PADDLE_CLIENT_TOKEN: ${PADDLE_CLIENT_TOKEN:-}
+      PADDLE_WEBHOOK_SECRET: ${PADDLE_WEBHOOK_SECRET:-}
+      PADDLE_ENVIRONMENT: ${PADDLE_ENVIRONMENT:-}
+      PADDLE_PRICE_STARTER: ${PADDLE_PRICE_STARTER:-}
+      PADDLE_PRICE_PRO: ${PADDLE_PRICE_PRO:-}
+      PADDLE_PRICE_ENTERPRISE: ${PADDLE_PRICE_ENTERPRISE:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      # Optional Sentry-compatible DSN; crashes are scrubbed of personal data before they are sent.
+      ERROR_MONITOR_DSN: ${ERROR_MONITOR_DSN:-}
+      APP_RELEASE: ${APP_RELEASE:-}
+      PEXELS_API_KEY: ${PEXELS_API_KEY:-}
+      LOGO_VISION_URL: ${LOGO_VISION_URL:-}
+      LOGO_VISION_API_KEY: ${LOGO_VISION_API_KEY:-}
+      LOGO_VISION_MODEL: ${LOGO_VISION_MODEL:-}
+      TIKTOK_DIRECT_POST: ${TIKTOK_DIRECT_POST:-no}
+      POSTIZ_YOUTUBE_MADE_FOR_KIDS: ${POSTIZ_YOUTUBE_MADE_FOR_KIDS:-}
+      POSTIZ_INSTAGRAM_WORKSPACE_ID: ${POSTIZ_INSTAGRAM_WORKSPACE_ID:-}
+      POSTIZ_FRONTEND_URL: ${POSTIZ_FRONTEND_URL:-https://platform.postiz.com}
+      INSTAGRAM_CLIENT_ID: ${INSTAGRAM_CLIENT_ID:-}
+      INSTAGRAM_CLIENT_SECRET: ${INSTAGRAM_CLIENT_SECRET:-}
+      FACEBOOK_CLIENT_ID: ${FACEBOOK_CLIENT_ID:-}
+      FACEBOOK_CLIENT_SECRET: ${FACEBOOK_CLIENT_SECRET:-}
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      TIKTOK_CLIENT_ID: ${TIKTOK_CLIENT_ID:-}
+      TIKTOK_CLIENT_SECRET: ${TIKTOK_CLIENT_SECRET:-}
+      YOUTUBE_MADE_FOR_KIDS: ${YOUTUBE_MADE_FOR_KIDS:-}
+      META_GRAPH_VERSION: ${META_GRAPH_VERSION:-}
+      POSTIZ_API_KEY: ${POSTIZ_API_KEY:-}
+      POSTIZ_API_BASE_URL: ${POSTIZ_API_BASE_URL:-https://api.postiz.com/public/v1}
+      S3_ENDPOINT: ${S3_ENDPOINT:?S3_ENDPOINT is required (the R2 S3 API endpoint)}
+      S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+      SOURCE_CONNECTOR_WORKSPACE_ID: ${SOURCE_CONNECTOR_WORKSPACE_ID:-}
+      SOURCE_CONNECTOR_INGRESS_TOKEN: ${SOURCE_CONNECTOR_INGRESS_TOKEN:-}
+      CHANNEL_MONITOR_INTERVAL_MS: "0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:4100/api/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  worker:
+    image: clip-network-worker:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: inference
+      args:
+        PRISMA_SCHEMA: prisma/schema.postgresql.prisma
+    restart: unless-stopped
+    logging: *default-logging
+    # ffmpeg, whisper.cpp and yt-dlp must not starve Postgres or the API. Size these to the VPS in
+    # .env.production. The defaults fit a 4 vCPU / 16 GB VPS (Hostinger KVM 4): 3 cores and 10 GB for media
+    # work, one core and 6 GB left for Postgres, the API, web and nginx. On a bigger host raise WORKER_CPUS
+    # (never above the host's core count, or the worker will not start) and WORKER_MEM_LIMIT.
+    mem_limit: ${WORKER_MEM_LIMIT:-10g}
+    cpus: ${WORKER_CPUS:-3.0}
+    # Work files (decoded audio, sections, renders) go to RAM through TMPDIR=/dev/shm: no disk I/O on the VPS's
+    # shared storage. Counted inside mem_limit; a job that outgrows it fails and is retried, it never fills the disk.
+    shm_size: ${WORKER_SHM_SIZE:-4gb}
+    pids_limit: 1024
+    command: ["node", "apps/api/dist/worker.js"]
+    stop_grace_period: 10m
+    # Isolation: the worker runs yt-dlp and ffmpeg on outside media, so it gets its own network with Postgres
+    # and nothing else. It never calls the API, web or nginx over HTTP (it talks to the database, R2 and the
+    # platforms on the internet), so they are unreachable from it. depends_on below is start order only.
+    networks:
+      - worker
+    healthcheck:
+      # The heartbeat file is in the worker's TMPDIR (os.tmpdir()), /dev/shm below.
+      test: ["CMD", "node", "-e", "const fs=require('node:fs'); const p=require('node:path').join(require('node:os').tmpdir(),'clip-network-worker-heartbeat'); const m=fs.statSync(p).mtimeMs; if(Date.now()-m>Math.max(600000,3*Number(process.env.CHANNEL_MONITOR_INTERVAL_MS||300000))) process.exit(1)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10m
+      retries: 3
+    environment:
+      NODE_ENV: production
+      TMPDIR: /dev/shm
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:?PUBLIC_APP_URL is required}
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL is required}
+      # Instant wake-up (LISTEN/NOTIFY, work-notify.ts) needs a direct Postgres session: set this when DATABASE_URL
+      # goes through PgBouncer in transaction mode. Empty uses DATABASE_URL.
+      WORK_NOTIFY_URL: ${WORK_NOTIFY_URL:-}
+      ENCRYPTION_MASTER_KEY: ${ENCRYPTION_MASTER_KEY:?ENCRYPTION_MASTER_KEY is required}
+      ERROR_MONITOR_DSN: ${ERROR_MONITOR_DSN:-}
+      APP_RELEASE: ${APP_RELEASE:-}
+      PEXELS_API_KEY: ${PEXELS_API_KEY:-}
+      LOGO_VISION_URL: ${LOGO_VISION_URL:-}
+      LOGO_VISION_API_KEY: ${LOGO_VISION_API_KEY:-}
+      LOGO_VISION_MODEL: ${LOGO_VISION_MODEL:-}
+      TIKTOK_DIRECT_POST: ${TIKTOK_DIRECT_POST:-no}
+      X_CLIENT_ID: ${X_CLIENT_ID:-}
+      X_CLIENT_SECRET: ${X_CLIENT_SECRET:-}
+      POSTIZ_YOUTUBE_MADE_FOR_KIDS: ${POSTIZ_YOUTUBE_MADE_FOR_KIDS:-}
+      INSTAGRAM_CLIENT_ID: ${INSTAGRAM_CLIENT_ID:-}
+      INSTAGRAM_CLIENT_SECRET: ${INSTAGRAM_CLIENT_SECRET:-}
+      FACEBOOK_CLIENT_ID: ${FACEBOOK_CLIENT_ID:-}
+      FACEBOOK_CLIENT_SECRET: ${FACEBOOK_CLIENT_SECRET:-}
+      YOUTUBE_CLIENT_ID: ${YOUTUBE_CLIENT_ID:-}
+      YOUTUBE_CLIENT_SECRET: ${YOUTUBE_CLIENT_SECRET:-}
+      TIKTOK_CLIENT_ID: ${TIKTOK_CLIENT_ID:-}
+      TIKTOK_CLIENT_SECRET: ${TIKTOK_CLIENT_SECRET:-}
+      YOUTUBE_MADE_FOR_KIDS: ${YOUTUBE_MADE_FOR_KIDS:-}
+      META_GRAPH_VERSION: ${META_GRAPH_VERSION:-}
+      POSTIZ_API_KEY: ${POSTIZ_API_KEY:-}
+      POSTIZ_API_BASE_URL: ${POSTIZ_API_BASE_URL:-https://api.postiz.com/public/v1}
+      S3_ENDPOINT: ${S3_ENDPOINT:?S3_ENDPOINT is required (the R2 S3 API endpoint)}
+      S3_BUCKET: ${S3_BUCKET:?S3_BUCKET is required}
+      S3_REGION: ${S3_REGION:-auto}
+      S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?S3_ACCESS_KEY_ID is required}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?S3_SECRET_ACCESS_KEY is required}
+      SOURCE_CONNECTOR_WORKSPACE_ID: ${SOURCE_CONNECTOR_WORKSPACE_ID:-}
+      SOURCE_CONNECTOR_SUBSCRIPTIONS_URL: ${SOURCE_CONNECTOR_SUBSCRIPTIONS_URL:-}
+      SOURCE_CONNECTOR_ADMIN_TOKEN: ${SOURCE_CONNECTOR_ADMIN_TOKEN:-}
+      SOURCE_AUTOMATION_ENABLED: ${SOURCE_AUTOMATION_ENABLED:-true}
+      RECORDING_WHISPER_MODEL: ${RECORDING_WHISPER_MODEL:-/opt/clip-models/base.bin}
+      TRANSCRIPTION_API_URL: ${TRANSCRIPTION_API_URL:-}
+      TRANSCRIPTION_API_KEY: ${TRANSCRIPTION_API_KEY:-}
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-whisper-large-v3-turbo}
+      HIGHLIGHT_LLM_URL: ${HIGHLIGHT_LLM_URL:-}
+      HIGHLIGHT_LLM_API_KEY: ${HIGHLIGHT_LLM_API_KEY:-}
+      HIGHLIGHT_LLM_MODEL: ${HIGHLIGHT_LLM_MODEL:-}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      # A recording scan uses every core the container may use (or WHISPER_SCAN_THREADS), split into whisper
+      # processes of WHISPER_THREADS_PER_PROCESS threads that transcribe windows in parallel.
+      WHISPER_SCAN_THREADS: ${WHISPER_SCAN_THREADS:-}
+      WHISPER_THREADS_PER_PROCESS: ${WHISPER_THREADS_PER_PROCESS:-2}
+      # 1 transcribes every window that is not near-silent; lower values transcribe the most promising part first.
+      ANALYSIS_TRANSCRIBE_SHARE: ${ANALYSIS_TRANSCRIBE_SHARE:-1}
+      # Empty means all work. Set publish,analysis,metrics,upkeep here when extra render workers run.
+      WORKER_QUEUES: ${WORKER_QUEUES:-}
+      # Scale-out and speed knobs (PRODUCTION_DEPLOYMENT_GUIDE.md, "Scaling workers"). Empty keeps the defaults.
+      WORKER_TURN_MS: ${WORKER_TURN_MS:-}
+      WORKER_SCAN_BATCH: ${WORKER_SCAN_BATCH:-}
+      AUDIO_DOWNLOAD_CONNECTIONS: ${AUDIO_DOWNLOAD_CONNECTIONS:-}
+      CLIP_VIDEO_ENCODER: ${CLIP_VIDEO_ENCODER:-}
+      CLIP_X264_PRESET: ${CLIP_X264_PRESET:-}
+      CLIP_FFMPEG_THREADS: ${CLIP_FFMPEG_THREADS:-}
+      WHISPER_AUDIO_CTX: ${WHISPER_AUDIO_CTX:-}
+      DISCOVERY_CONCURRENCY: ${DISCOVERY_CONCURRENCY:-4}
+      AUTO_PUBLISH_DISABLED: ${AUTO_PUBLISH_DISABLED:-false}
+      CHANNEL_MONITOR_INTERVAL_MS: ${CHANNEL_MONITOR_INTERVAL_MS:-300000}
+      # Heartbeat to an external uptime monitor (healthchecks.io, Better Stack); pinged only while healthy.
+      HEALTHCHECK_PING_URL: ${HEALTHCHECK_PING_URL:-}
+      HEALTHCHECK_PING_INTERVAL_MS: ${HEALTHCHECK_PING_INTERVAL_MS:-300000}
+      # Media retention in days (0 turns a category off); see "Media retention" in the deployment guide.
+      MEDIA_RETENTION_ENABLED: ${MEDIA_RETENTION_ENABLED:-true}
+      MEDIA_RETENTION_REJECTED_DAYS: ${MEDIA_RETENTION_REJECTED_DAYS:-30}
+      MEDIA_RETENTION_SUPERSEDED_DAYS: ${MEDIA_RETENTION_SUPERSEDED_DAYS:-30}
+      MEDIA_RETENTION_SOURCE_DAYS: ${MEDIA_RETENTION_SOURCE_DAYS:-7}
+      MEDIA_RETENTION_FREE_UNAPPROVED_DAYS: ${MEDIA_RETENTION_FREE_UNAPPROVED_DAYS:-90}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  # Optional extra render capacity on the same or another host, sharing the database and storage:
+  #   docker compose -f docker-compose.prod.yml --profile render-workers up -d --scale worker-render=2
+  # Every render claims its clip atomically and plan job limits count across all workers.
+  worker-render:
+    extends:
+      service: worker
+    profiles: ["render-workers"]
+    mem_limit: ${RENDER_WORKER_MEM_LIMIT:-${WORKER_MEM_LIMIT:-4g}}
+    cpus: ${RENDER_WORKER_CPUS:-${WORKER_CPUS:-2}}
+    environment:
+      WORKER_QUEUES: render
+      WORKER_CONCURRENCY: ${RENDER_WORKER_CONCURRENCY:-1}
+
+  # Horizontal scale-out for many workspaces: N identical job workers (analysis, renders, posts, metrics) next
+  # to the one `worker` that also runs upkeep (discovery, notifications, retention: those must run once).
+  #   docker compose -f docker-compose.prod.yml --profile job-workers up -d --scale worker-jobs=4
+  # Replicas claim rows atomically (lease + compare-and-set), take per-workspace turns through the database,
+  # and count plan job limits across every replica, so any number can run against one Postgres.
+  worker-jobs:
+    extends:
+      service: worker
+    profiles: ["job-workers"]
+    mem_limit: ${JOB_WORKER_MEM_LIMIT:-${WORKER_MEM_LIMIT:-6g}}
+    cpus: ${JOB_WORKER_CPUS:-${WORKER_CPUS:-8}}
+    deploy:
+      replicas: ${JOB_WORKER_REPLICAS:-1}
+    environment:
+      WORKER_QUEUES: publish,render,analysis,metrics
+      WORKER_CONCURRENCY: ${JOB_WORKER_CONCURRENCY:-${WORKER_CONCURRENCY:-2}}
+
+  # Analysis and renders with whisper on an NVIDIA GPU (needs the NVIDIA Container Toolkit on the host):
+  #   docker compose -f docker-compose.prod.yml --profile gpu-workers up -d
+  # Takes the same queues as worker-jobs; run it instead of, or next to, CPU replicas.
+  worker-gpu:
+    extends:
+      service: worker
+    profiles: ["gpu-workers"]
+    image: clip-network-worker-gpu:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: inference-gpu
+      args:
+        PRISMA_SCHEMA: prisma/schema.postgresql.prisma
+    mem_limit: ${GPU_WORKER_MEM_LIMIT:-${WORKER_MEM_LIMIT:-6g}}
+    cpus: ${GPU_WORKER_CPUS:-${WORKER_CPUS:-4}}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    environment:
+      WORKER_QUEUES: publish,render,analysis,metrics
+      WORKER_CONCURRENCY: ${GPU_WORKER_CONCURRENCY:-${WORKER_CONCURRENCY:-2}}
+
+  web:
+    image: clip-network-web:latest
+    logging: *default-logging
+    mem_limit: ${WEB_MEM_LIMIT:-1g}
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        # nginx serves the API under /api on the app's own domain.
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-${PUBLIC_APP_URL}}
+        NEXT_PUBLIC_LEGAL_EMAIL: ${NEXT_PUBLIC_LEGAL_EMAIL:-}
+        # Browsers upload and play media straight from R2, so the CSP must allow its origin.
+        NEXT_PUBLIC_CSP_CONNECT_SRC: ${S3_ENDPOINT:?S3_ENDPOINT is required}
+    restart: unless-stopped
+    environment:
+      # Canonical links, sitemap and social cards use the public origin.
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:?PUBLIC_APP_URL is required}
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3100/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  nginx:
+    image: nginx:1.30.8-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:8080:80"
+    environment:
+      # The template uses no environment variables (the page CSP comes from the web app). The filter
+      # matches none, so the template step leaves nginx's own $variables alone.
+      NGINX_ENVSUBST_FILTER: ^NGINX_TEMPLATE_NONE$$
+    volumes:
+      - ./nginx/nginx.prod.conf:/etc/nginx/templates/default.conf.template:ro
+    healthcheck:
+      # Through nginx to the API's readiness check, so a dead proxy or a broken upstream both show.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/api/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      web:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+networks:
+  default:
+  # Worker isolation (see the worker service). Not "internal": the worker needs the internet for R2 and the platforms.
+  worker:
+
+volumes:
+  postgres_data:
+  # Used only with STORAGE=local-minio (the local-storage profile). On a server that moved to R2, an old
+  # volume stays in place until scripts/migrate-minio-to-r2.sh has copied it.
+  minio_data:
