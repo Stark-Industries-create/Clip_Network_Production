@@ -1,3 +1,5 @@
+import { invalidLiveClippingSettings } from './engines/editing/live-windows.js';
+
 type Service = 'api' | 'worker';
 
 /** Reject invalid production settings before opening sockets or claiming jobs. */
@@ -83,7 +85,23 @@ export function assertProductionConfig(service: Service, env = process.env) {
     }
   }
 
+  // Live clipping (docs/LIVE_CLIPPING_PLAN.md): off or youtube, and window settings inside their ranges.
+  invalid.push(...invalidLiveClippingSettings(env));
+  // Live segments are fetched by Node through the same proxy as yt-dlp; only an http(s) proxy can carry them, and from
+  // the server's own address YouTube refuses the stream (signed URLs are tied to the address that asked).
+  const firstProxy = (value('YTDLP_PROXY').split(/[\s,]+/)[0] ?? '').toLowerCase();
+  if (value('LIVE_CLIPPING').toLowerCase() === 'youtube' && !/^https?:\/\//.test(firstProxy)) {
+    invalid.push('LIVE_CLIPPING (needs YTDLP_PROXY to start with an http(s) proxy, such as http://warp:1080)');
+  }
+
   if (invalid.length) throw new Error(`Invalid production ${service} settings: ${[...new Set(invalid)].join(', ')}`);
+  // YouTube refuses this server's own address ("Sign in to confirm you're not a bot"), so every YouTube request goes
+  // through YTDLP_PROXY (the warp service by default). Going direct is allowed for a test but never silent.
+  const proxy = value('YTDLP_PROXY');
+  if (proxy && proxy.trim().toLowerCase() === 'off') {
+    console.warn(`WARNING (${service}): YTDLP_PROXY=off. YouTube requests leave from this server's own address, which ` +
+      'YouTube bot-checks; remove the setting to go through the warp service.');
+  }
   // Not fatal (a super admin can also enter the DSN in Admin > Integrations), but loud: without it crashes are only in the logs.
   if (!value('ERROR_MONITOR_DSN')) {
     console.warn(`${'!'.repeat(72)}\nWARNING (${service}): ERROR_MONITOR_DSN is not set. Crashes and failed background passes are NOT ` +
