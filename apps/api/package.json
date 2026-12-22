@@ -20,7 +20,7 @@
     "@remotion/bundler": "4.0.550",
     "@remotion/renderer": "4.0.550",
     "compromise": "14",
-    "fastify": "^5.2.0",
+    "fastify": "^5.12.10",
     "react": "19",
     "react-dom": "19",
     "remotion": "4.0.550",
@@ -30,6 +30,6 @@
     "@prisma/adapter-better-sqlite3": "^7.10.1",
     "fast-check": "4.11.0",
     "prisma": "^7.10.1",
-    "tsx": "^4.19.2"
+    "tsx": "^4.23.16"
   }
 }
