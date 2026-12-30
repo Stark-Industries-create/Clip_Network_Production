@@ -108,6 +108,25 @@ describe('Total Value ordering of renders and posts', () => {
       automationSourceKey: 'k', executionStatus: 'QUEUED', priority, createdAt, ...extra,
     } });
 
+  it('finds the first requested clip behind a full page of higher priority follow-ups', async () => {
+    const { workspace, creator } = await workspaceWithCreator();
+    for (const done of [true, false]) {
+      const source = await prisma.channelVideo.create({ data: {
+        workspaceId: workspace.id, creatorId: creator.id, externalVideoId: String(done), title: 'Replay',
+        videoUrl: 'https://www.twitch.tv/videos/' + Number(done), requestedAt: NOW, firstClipReadyAt: done ? NOW : null,
+      } });
+      for (let i = 0; i < (done ? 6 : 1); i++) {
+        await clip(workspace.id, creator.id, done ? 'later' : 'first', done ? 1 : 0.1, NOW, { sourceVideoId: source.id });
+      }
+    }
+    const first = () => readyClips(prisma, workspace.id, 5, NOW, 'first');
+    expect((await first()).map(c => c.title)).toEqual(['first']);
+    const normal = await readyClips(prisma, workspace.id, 5, NOW, true);
+    expect(normal.map(c => c.title)).toEqual(['first', 'later', 'later', 'later', 'later']);
+    await prisma.channelVideo.updateMany({ where: { workspaceId: workspace.id }, data: { firstClipReadyAt: NOW } });
+    expect(await first()).toEqual([]);
+  });
+
   it('renders the most valuable clip first, clips without a value last, and anything waiting too long before all', async () => {
     const { workspace, creator } = await workspaceWithCreator();
     const fresh = new Date(NOW.getTime() - 60_000);

@@ -431,13 +431,11 @@ export async function nextTask({ prisma, storage, analyzer, queues: wanted = new
     let firstClip = false;
     const pick = async (): Promise<Omit<PoolTask, 'workspaceId'> | null> => {
       if (candidateException) {
-        const clip = (await readyClips(prisma, workspace.id, 5, undefined, true)).find(row => !claimedSubjects.has(row.id));
-        if (!clip?.sourceVideoId) return null;
-        firstClip = !!await prisma.channelVideo.findFirst({
-          where: { workspaceId: workspace.id, id: clip.sourceVideoId, firstClipReadyAt: null, requestedAt: { not: null } },
-          select: { id: true },
-        });
-        return firstClip ? { kind: 'RENDER', subjectId: clip.id, run: () => renderStoredClip(prisma, clip, storage) } : null;
+        // Filter before ranking and pagination so follow-up clips cannot hide the first playable result.
+        const clip = (await readyClips(prisma, workspace.id, 5, undefined, 'first')).find(row => !claimedSubjects.has(row.id));
+        if (!clip) return null;
+        firstClip = true;
+        return { kind: 'RENDER', subjectId: clip.id, run: () => renderStoredClip(prisma, clip, storage) };
       }
       if (!full && !askedOnly && takes('PUBLISH') && await autoPublishAllowed(prisma, workspace.id)) {
         // Autopilot approves clips whose review window has passed, so they post without waiting for the next tick.

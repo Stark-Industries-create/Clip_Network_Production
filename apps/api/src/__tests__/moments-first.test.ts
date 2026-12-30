@@ -354,8 +354,9 @@ describe('moments first: analysis keeps moments, a click renders one', () => {
     const oldest = await video(1);
     const due = await video(2, { nextAutomationAttemptAt: new Date(Date.now() - 1000) });
     await video(3, { nextAutomationAttemptAt: new Date(Date.now() + 3600_000) });
+    const continuation = await video(0, { nextAutomationAttemptAt: REQUESTED_ATTEMPT_AT, firstClipReadyAt: new Date() });
     const asked = await video(4, { nextAutomationAttemptAt: REQUESTED_ATTEMPT_AT });
-    expect((await readySources(prisma, workspace.id)).map((row) => row.id)).toEqual([asked.id, oldest.id, due.id]);
+    expect((await readySources(prisma, workspace.id)).map((row) => row.id)).toEqual([asked.id, continuation.id, oldest.id, due.id]);
     expect((await readySources(prisma, workspace.id, 1)).map((row) => row.id)).toEqual([asked.id]);
   });
 

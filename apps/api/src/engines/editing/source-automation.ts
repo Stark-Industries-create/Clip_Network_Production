@@ -681,6 +681,9 @@ export function stableClipId(sourceId: string, startSec: number, endSec: number)
 
 export { clipTitle } from './clip-titles.js';
 
+const inaccessibleRecording = /Private video|members-only|This video is private|video has been removed/i;
+const transientDownload = /timed out|ETIMEDOUT|ECONNRESET|ENOTFOUND/i;
+
 /** A user-facing reason for a failed analysis, from the underlying tool's error. */
 export function describeAnalysisError(error: unknown) {
   const text = error instanceof Error ? error.message : String(error);
@@ -690,11 +693,11 @@ export function describeAnalysisError(error: unknown) {
   if (/Sign in to confirm|not a bot/i.test(text)) {
     return 'YouTube asked us for a sign-in check, so the video could not be downloaded. We\'ll try again automatically.';
   }
-  if (/Private video|members-only|This video is private|Video unavailable|has been removed/i.test(text)) {
+  if (inaccessibleRecording.test(text) || /Video unavailable|has been removed/i.test(text)) {
     return 'This video is private, members-only or removed, so it cannot be clipped.';
   }
   if (/HTTP Error 429|Too Many Requests/i.test(text)) return 'The platform is limiting downloads right now. We\'ll try again automatically.';
-  if (/timed out|ETIMEDOUT|ECONNRESET|ENOTFOUND/i.test(text)) return 'The download timed out. We\'ll try again automatically.';
+  if (transientDownload.test(text)) return 'The download timed out. We\'ll try again automatically.';
   return 'We could not finish checking this recording. We\'ll try again automatically.';
 }
 
@@ -814,7 +817,8 @@ export async function readySources(prisma: PrismaClient, workspaceId: string, ta
   const base = { workspaceId, clipJobId: null, detectionStatus: 'DETECTED', AND: [askedOnly ? ASKED_FOR : MAY_ANALYZE] } satisfies Prisma.ChannelVideoWhereInput;
   const requested = await prisma.channelVideo.findMany({
     where: { ...base, nextAutomationAttemptAt: { lte: REQUESTED_ATTEMPT_AT } },
-    orderBy: { detectedAt: 'asc' }, take, select: { id: true },
+    // A multi-part replay keeps its request marker between parts. Let unseen requests go first.
+    orderBy: [{ firstClipReadyAt: { sort: 'asc', nulls: 'first' } }, { detectedAt: 'asc' }], take, select: { id: true },
   });
   if (requested.length >= take) return requested;
   const rest = await prisma.channelVideo.findMany({
@@ -1432,14 +1436,21 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
       return true;
     }
     const message = describeAnalysisError(error);
+    const detail = error instanceof Error ? error.message : String(error);
     // Retries wait longer each time (10, 20, 40, 80 minutes) and stop after ANALYSIS_MAX_FAILURES in a row, so a
     // recording that can never be analysed does not take a worker every 10 minutes forever.
     const failures = priorFailures + 1;
-    if (failures >= analysisMaxFailures()) {
+    // A generic "unavailable" can be temporary. Only stop on an explicit access or configuration failure.
+    const permanent = detail.includes('English-only whisper model') ||
+      (inaccessibleRecording.test(detail) && !/429|Too Many Requests|Sign in to confirm|not a bot/i.test(detail));
+    if (permanent || failures >= analysisMaxFailures()) {
+      const reason = message.replace(" We'll try again automatically.", '');
       await release({ detectionStatus: 'SKIPPED', automationFailures: failures, nextAutomationAttemptAt: null,
-        automationError: `${message} Stopped after ${failures} tries. Use "Find moments" to try again.` });
+        automationError: `${reason} Stopped after ${failures} ${failures === 1 ? 'try' : 'tries'}. Use "Find moments" to try again.` });
     } else {
-      await release({ automationFailures: failures, nextAutomationAttemptAt: new Date(Date.now() + analysisRetryDelayMs(failures)),
+      const quickRetry = failures === 1 && source.requestedAt && !source.firstClipReadyAt &&
+        transientDownload.test(detail) && !/429|Too Many Requests|Sign in to confirm|not a bot/i.test(detail);
+      await release({ automationFailures: failures, nextAutomationAttemptAt: new Date(Date.now() + (quickRetry ? 60_000 : analysisRetryDelayMs(failures))),
         automationError: message });
     }
     // Log the cause (tool output, never credentials) so operators can see why analysis failed.
@@ -2339,11 +2350,12 @@ export const RENDER_STARVATION_MS = 30 * 60_000;
  * waited RENDER_STARVATION_MS, oldest first; otherwise the highest Total Value first (clips without one last). With
  * `askedOnly`, only clips of recordings a person asked for.
  */
-export async function readyClips(prisma: PrismaClient, workspaceId: string, take = 4, now = new Date(), askedOnly = false) {
+export async function readyClips(prisma: PrismaClient, workspaceId: string, take = 4, now = new Date(), askedOnly: boolean | 'first' = false) {
   // Not gated on the channel's automatic clipping: pausing a channel stops new checks and analyses, but a clip
   // already chosen (and counted against the month's clips) is still rendered.
   const where = {
-    workspaceId, automationSourceKey: { not: null }, ...(askedOnly ? { sourceVideo: ASKED_FOR } : {}),
+    workspaceId, automationSourceKey: { not: null },
+    ...(askedOnly ? { sourceVideo: { workspaceId, ...ASKED_FOR, ...(askedOnly === 'first' ? { firstClipReadyAt: null } : {}) } } : {}),
     OR: [{ executionStatus: 'QUEUED' }, {
       executionStatus: 'RUNNING', renderLeaseAt: { lt: new Date(now.getTime() - RENDER_LEASE_MS) }, renderAttempts: { lt: MAX_RENDER_ATTEMPTS },
     }],
@@ -2352,6 +2364,16 @@ export async function readyClips(prisma: PrismaClient, workspaceId: string, take
     where: { ...where, createdAt: { lt: new Date(now.getTime() - RENDER_STARVATION_MS) } }, orderBy: { createdAt: 'asc' }, take,
   });
   if (waiting.length >= take) return waiting;
+  // Keep the starvation safeguard, then prioritize a playable result even at normal concurrency.
+  if (askedOnly === true) {
+    const first = await prisma.clipJob.findMany({
+      where: { ...where, sourceVideo: { workspaceId, ...ASKED_FOR, firstClipReadyAt: null },
+        id: { notIn: waiting.map(clip => clip.id) } },
+      orderBy: [{ priority: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }], take: take - waiting.length,
+    });
+    waiting.push(...first);
+    if (waiting.length >= take) return waiting;
+  }
   const best = await prisma.clipJob.findMany({
     where: { ...where, id: { notIn: waiting.map((clip) => clip.id) } },
     orderBy: [{ priority: { sort: 'desc', nulls: 'last' } }, { createdAt: 'asc' }], take: take - waiting.length,

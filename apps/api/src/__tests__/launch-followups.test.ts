@@ -80,8 +80,32 @@ describe('Analysis retries and stage times (database)', () => {
     expect(row.detectionStatus).toBe('SKIPPED');
     expect(row.nextAutomationAttemptAt).toBeNull();
     expect(row.automationError).toMatch(/Stopped after 3 tries/);
+    expect(row.automationError).not.toMatch(/try again automatically/);
     // Not picked up again by itself.
     expect(await analyzeSource(prisma, video.id, storage)).toBe(false);
+  });
+
+  it.each([
+    ['Private video', 0], ['ETIMEDOUT', 60], ['HTTP Error 429 timed out', 600], ['Video unavailable', 600],
+  ] as const)('handles requested recording errors: %s', async (detail, seconds) => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error(detail));
+    const workspace = await prisma.workspace.create({ data: { name: 'request', slug: 'request-' + seconds + Math.random() } });
+    const creator = await prisma.creatorAccount.create({
+      data: { workspaceId: workspace.id, handle: 'req', displayName: 'req', platform: 'TWITCH', channelUrl: 'https://www.twitch.tv/req' },
+    });
+    const video = await prisma.channelVideo.create({ data: {
+      workspaceId: workspace.id, creatorId: creator.id, externalVideoId: 'req', title: 'Replay',
+      videoUrl: 'https://www.twitch.tv/videos/1', requestedAt: new Date(),
+    } });
+    const start = Date.now();
+    await analyzeSource(prisma, video.id, storage);
+    const row = await prisma.channelVideo.findUniqueOrThrow({ where: { id: video.id } });
+    expect(row.detectionStatus).toBe(seconds ? 'DETECTED' : 'SKIPPED');
+    if (seconds) {
+      expect(row.nextAutomationAttemptAt!.getTime()).toBeGreaterThanOrEqual(start + seconds * 1000);
+      expect(row.nextAutomationAttemptAt!.getTime()).toBeLessThanOrEqual(Date.now() + seconds * 1000);
+    } else expect(row.nextAutomationAttemptAt).toBeNull();
   });
 
   it('counts an analysis attempt when it starts, so a recording that kills the worker stops after the cap', async () => {
