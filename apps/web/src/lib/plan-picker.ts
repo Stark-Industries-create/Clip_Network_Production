@@ -26,6 +26,8 @@ export function plansLink(href: string, origin: string): PickerRequest | null {
   let url: URL;
   try { url = new URL(href, origin); } catch { return null; }
   if (url.origin !== origin || url.pathname !== '/settings/billing') return null;
+  // Recovery links need the billing page to validate the workspace and interval.
+  if (['again', 'workspace', 'interval'].some(key => url.searchParams.has(key))) return null;
   const plan = parsePlanParam(url.searchParams.get('checkout'));
   return plan ? { plan } : url.hash === '#plans' ? {} : null;
 }

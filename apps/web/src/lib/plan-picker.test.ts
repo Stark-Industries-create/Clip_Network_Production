@@ -2,6 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { onOpenPlans, openPlans, plansLink, type PickerRequest } from './plan-picker';
 import { checkoutHref, PLANS_HREF, upgradeHref } from './upgrade';
 
+it('leaves workspace and interval validation to billing for recovery links', () => {
+  const origin = 'https://app.test';
+  expect(plansLink('/settings/billing?checkout=pro&again=1&interval=year&workspace=w', origin)).toBeNull();
+});
+
 const origin = 'https://app.example';
 
 describe('plan picker', () => {

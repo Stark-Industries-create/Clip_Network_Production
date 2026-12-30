@@ -255,7 +255,7 @@ export async function runClipQa(filePath: string, options: RunClipQaOptions): Pr
   let stderr: string;
   try {
     ({ stderr } = await promisify(execFile)(ffmpeg, [
-      '-hide_banner', '-nostats', '-i', filePath,
+      '-hide_banner', '-nostats', '-xerror', '-i', filePath, '-map', '0:v:0', '-map', '0:a:0',
       // freezedetect at its default noise floor; 2 s keeps a held reaction from counting as a stall.
       '-vf', 'blackdetect=d=0.3:pix_th=0.10,freezedetect=n=-60dB:d=2',
       '-af', 'silencedetect=n=-45dB:d=1,ebur128=peak=true',

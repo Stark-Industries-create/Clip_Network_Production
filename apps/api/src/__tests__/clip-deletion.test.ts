@@ -4,11 +4,20 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
 import { prismaClientFor } from '../db.js';
 import { buildServer } from '../server.js';
 import { removeDeletedMedia } from '../services/clip-deletion.js';
+
+// Keep URL validation real without relying on external DNS during deletion tests.
+vi.mock('node:dns/promises', async (importOriginal) => ({
+  ...await importOriginal<typeof import('node:dns/promises')>(),
+  lookup: async (host: string) => {
+    if (host !== 'www.twitch.tv') throw new Error(`Unexpected fixture host ${host}`);
+    return [{ address: '93.184.216.34', family: 4 }];
+  },
+}));
 
 const DB_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'data', 'clip-deletion-test.db');
 const DB_URL = `file:${DB_PATH.replace(/\\/g, '/')}`;
@@ -30,7 +39,7 @@ describe('deleting clips and removing creators', () => {
     const res = await app.inject({ method: 'POST', url: '/api/v1/creators', headers: owner, payload: {
       handle, displayName: handle, platform: 'TWITCH', channelUrl: `https://www.twitch.tv/${handle}`,
     } });
-    expect(res.json()).toMatchObject({ success: true });
+    expect(res.json(), res.body).toMatchObject({ success: true });
     return res;
   }
   async function clipOf(creatorId: string, done = true) {

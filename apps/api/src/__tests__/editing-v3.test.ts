@@ -115,6 +115,29 @@ describe('Editing engine v3: jump cuts, transitions, media, templates, crop', ()
     const directory = mkdtempSync(join(tmpdir(), 'clip-network-v3-'));
     afterAll(() => rmSync(directory, { recursive: true, force: true }));
 
+    it('seeks to the requested late picture and audio, including the second cut', async () => {
+      const ff = (...args: string[]) => execFileSync('ffmpeg', ['-y', '-v', 'error', ...args], { cwd: directory });
+      // White and audible from 20 to 22 seconds only. The second cut must be black and silent.
+      ff('-f', 'lavfi', '-i', "color=black:s=320x180:r=30:d=26,drawbox=color=white:t=fill:enable='between(t,20,22)'",
+        '-f', 'lavfi', '-i', "aevalsrc='if(between(t,20,22),0.5*sin(2*PI*440*t),0)':d=26:s=48000",
+        '-c:v', 'libx264', '-g', '90', '-c:a', 'aac', 'late.mp4');
+      await renderVerticalShortWithSfx({ sourceVideoPath: join(directory, 'late.mp4'),
+        outputMp4Path: join(directory, 'late-result.mp4'), segments: [{ startSec: 20.25, endSec: 21.25 },
+          { startSec: 23.25, endSec: 24.25 }], cues: [], layout: 'CENTER_CROP_9_16',
+        captionStyle: 'HIGH_ENERGY', enableSfx: false });
+      for (const [at, bright] of [['0.4', true], ['1.4', false]] as const) {
+        const pixel = ff('-ss', at, '-i', 'late-result.mp4', '-frames:v', '1', '-vf', 'scale=1:1',
+          '-pix_fmt', 'gray', '-f', 'rawvideo', '-');
+        const audio = ff('-ss', at, '-i', 'late-result.mp4', '-t', '0.2', '-ac', '1', '-ar', '8000', '-f', 's16le', '-');
+        expect(pixel.length).toBe(1);
+        expect(pixel[0]! > 128).toBe(bright);
+        expect(audio.length).toBeGreaterThan(2000);
+        let peak = 0;
+        for (let i = 0; i < audio.length; i += 2) peak = Math.max(peak, Math.abs(audio.readInt16LE(i)));
+        expect(peak > 300).toBe(bright);
+      }
+    }, 60_000);
+
     it('cuts with a cross-fade, crops, mixes ducked music and a recorded effect, overlays B-roll and templates', async () => {
       const ff = (...args: string[]) => execFileSync('ffmpeg', ['-y', '-v', 'error', ...args], { cwd: directory });
       ff('-f', 'lavfi', '-i', 'testsrc2=size=1920x1080:rate=30:duration=8', '-f', 'lavfi', '-i', 'sine=frequency=300:duration=8',
@@ -209,7 +232,19 @@ describe('Editing engine v3: jump cuts, transitions, media, templates, crop', ()
         compliancePassed: true, complianceScore: 90, complianceReportJson: '{}', editingStyleId: 'custom', styleJson: JSON.stringify(style),
         executionStatus: 'RUNNING',
       } });
+      const started = performance.now();
       const result = await produceClipMedia(prisma, clip, getS3StorageConfig()!, directory, { message: '' });
+      const elapsedMs = Math.round(performance.now() - started);
+      for (const [file, width] of [['output.mp4', 1080], ['standard.mp4', 540]] as const) {
+        const probe = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries',
+          'stream=codec_type,width,height,duration', '-of', 'json', file], { cwd: directory, encoding: 'utf8' }));
+        const video = probe.streams.find((s: { codec_type: string }) => s.codec_type === 'video');
+        const audio = probe.streams.find((s: { codec_type: string }) => s.codec_type === 'audio');
+        expect(video).toMatchObject({ width, height: width * 16 / 9 });
+        expect(Math.abs(Number(video.duration) - result.durationSec)).toBeLessThan(0.15);
+        expect(Math.abs(Number(video.duration) - Number(audio.duration))).toBeLessThan(0.15);
+      }
+      if (process.env['BENCH_RENDER'] === 'true') console.info('Fixture render ms', elapsedMs);
       // About 2 s of silence out (minus padding) and 0.3 s of cross-fade overlap.
       expect(result.durationSec).toBeGreaterThan(5);
       expect(result.durationSec).toBeLessThan(6.5);
@@ -306,7 +341,11 @@ describe('Editing engine v3: jump cuts, transitions, media, templates, crop', ()
       vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
         const url = new URL(String(input));
         if (init?.method === 'PUT') {
-          if (url.pathname.endsWith('.mp4')) uploads.push(Buffer.from(await new Response(init.body as ConstructorParameters<typeof Response>[0]).arrayBuffer()));
+          if (url.pathname.endsWith('.mp4')) {
+            const bytes = Buffer.from(await new Response(init.body as ConstructorParameters<typeof Response>[0]).arrayBuffer());
+            // Parallel uploads may complete in either order. Check the master file by key.
+            if (!url.pathname.endsWith('.sd.mp4')) uploads.push(bytes);
+          }
           return new Response(null, { status: 200 });
         }
         const bytes = readFileSync(join(media, 'source.mp4'));

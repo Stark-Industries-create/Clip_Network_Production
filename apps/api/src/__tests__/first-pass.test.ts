@@ -69,6 +69,8 @@ describe('first pass: pure rules', () => {
   });
 
   it('drops moments that overlap a made clip, keeping identical ranges', () => {
+    const exact = { startSec: 584, endSec: 592 };
+    expect(withoutMadeOverlaps([exact], [{ startSec: 565, endSec: 585 }, exact])).toEqual([exact]);
     fc.assert(fc.property(
       fc.array(fc.tuple(fc.nat(1000), fc.integer({ min: 1, max: 60 })), { maxLength: 20 }),
       fc.array(fc.tuple(fc.nat(1000), fc.integer({ min: 1, max: 60 })), { maxLength: 5 }),
@@ -119,6 +121,42 @@ describe('first pass: a long caption-less recording gets its first clips before 
   });
   const A = 'Okay, this is the play that won the whole tournament, because nobody saw the flank coming at all.';
   const B = 'Wait, listen, the reason this worked is simple: we saved the ultimate for the very last fight.';
+
+  it('charges a monitored recording to the trial only and releases it for future manual runs', async () => {
+    vi.stubEnv('GROWTH_AUTOMATION_TRIAL', 'true');
+    try {
+      const workspace = await prisma.workspace.create({ data: { name: 'Preview', slug: 'preview', planTier: 'FREE' } });
+      const workspaceId = workspace.id;
+      const creator = await prisma.creatorAccount.create({ data: { workspaceId, handle: 'preview',
+        displayName: 'Preview', platform: 'TWITCH', channelUrl: 'https://www.twitch.tv/preview' } });
+      await prisma.automationTrial.create({ data: { workspaceId, creatorId: creator.id,
+        expiresAt: new Date(Date.now() + 3600000) } });
+      const source = await prisma.channelVideo.create({ data: { workspaceId, creatorId: creator.id,
+        externalVideoId: '2944697099', title: 'Preview stream', trialRecording: true, requestedAt: new Date(),
+        detectionSource: 'TWITCH_REPLAY_MONITOR', videoUrl: 'https://www.twitch.tv/videos/2944697099',
+        durationSec: 600, detectionStatus: 'DETECTED' } });
+      let stored = false;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async input =>
+        stored && String(input).includes('shared/recordings') ? Response.json({ durationSec: 600,
+          mediaUrl: source.videoUrl, cues: [line(120, A)], highlights: [moment(120, A, 40)] })
+          : new Response(null, { status: 404 }));
+      const analyze = vi.fn(async (): Promise<AnalysisOutcome> => {
+        stored = true;
+        return { status: 'READY', cost: { transcriptSource: 'WHISPER', recordingSec: 600, wallSec: 90 } as never };
+      });
+      expect(await analyzeSource(prisma, source.id, storage, analyze)).toBe(true);
+      expect(await prisma.channelVideo.findUniqueOrThrow({ where: { id: source.id } }))
+        .toMatchObject({ detectionStatus: 'PROCESSING', trialRecording: false });
+      expect(await prisma.automationTrial.findUniqueOrThrow({ where: { workspaceId } }))
+        .toMatchObject({ secondsUsed: 600, clipsUsed: 1 });
+      expect(await prisma.workspace.findUniqueOrThrow({ where: { id: workspaceId } }))
+        .toMatchObject({ analysisSecondsUsed: 0, clipsUsedThisPeriod: 0 });
+      expect(await prisma.clipJob.findMany({ where: { workspaceId }, include: { publishPosts: true } }))
+        .toMatchObject([{ quotaChargedAt: null, publishPosts: [], executionStatus: 'QUEUED' }]);
+      expect(await analyzeSource(prisma, source.id, storage, analyze)).toBe(false);
+      expect(analyze).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
 
   it('makes the first clips from a first pass, then adds the rest without overlaps or a second charge', async () => {
     const workspace = await prisma.workspace.create({ data: { name: 'tw', slug: `tw-${Date.now()}`, planTier: 'PRO', monthlyClipLimit: 50 } });

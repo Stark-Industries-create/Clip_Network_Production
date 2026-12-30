@@ -6,7 +6,16 @@ import {
   ChatAggregator, flushChat, kickPublicKeySource, registerChatConnectorRoutes, subscribeKickChat, subscribeTwitchChat, verifyKickSignature, verifyTwitchSignature,
 } from '../services/chat-connectors.js';
 import { deadEdges } from '../engines/editing/clip-qa.js';
-import { shiftClipTimings } from '../engines/editing/render-clip.js';
+import { delayedAudioLead, shiftClipTimings } from '../engines/editing/render-clip.js';
+
+it('only skips verified leading gaps with enough usable footage remaining', () => {
+  expect(delayedAudioLead(0, 2.666009, 0, 16)).toBe(2.52);
+  expect(delayedAudioLead(0, 2.666009, 1, 16)).toBe(1.52);
+  expect(delayedAudioLead(0, 2.666009, 2, 16)).toBe(0);
+  expect(delayedAudioLead(0, 2.666009, 0, 7)).toBe(0);
+  expect(delayedAudioLead(1, 2.666009, 0, 16)).toBe(0);
+  expect(delayedAudioLead(0, NaN, 0, 16)).toBe(0);
+});
 
 const SECRET = 'twitch-secret-1234';
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });

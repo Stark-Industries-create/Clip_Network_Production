@@ -6,7 +6,7 @@ import { usePathname } from 'next/navigation';
 import { Zap } from 'lucide-react';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { apiRequest } from '@/lib/saas-types';
-import { quotaLeft, resetDay, upgradeHref } from '@/lib/upgrade';
+import { inviteInstead, quotaLeft, resetDay, upgradeHref } from '@/lib/upgrade';
 import { cn } from '@/lib/utils';
 import { length } from '@/components/replay-length';
 
@@ -17,7 +17,7 @@ type Usage = { analysisHoursUsed: number; monthlyAnalysisHours: number };
  * opens the plans. On the biggest plan there is nothing to upgrade to, so the amount shows only from the last fifth.
  */
 export function HeaderQuota() {
-  const { token, workspace } = useAuth();
+  const { token, workspace, checkoutAvailable } = useAuth();
   const pathname = usePathname();
   const [usage, setUsage] = useState<Usage | null>(null);
 
@@ -35,7 +35,7 @@ export function HeaderQuota() {
   const [amount, words] = left.scarce === 'hours' && left.hours !== null
     ? [left.hours > 0 ? length(left.hours * 3600) : '0 min', 'of video left']
     : [String(left.clips), `clip${left.clips === 1 ? '' : 's'} left`];
-  const canUpgrade = workspace.planTier !== 'ENTERPRISE';
+  const canUpgrade = workspace.planTier !== 'ENTERPRISE' && !inviteInstead(checkoutAvailable, workspace.limitsRestricted);
   return (
     <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
       {/* Quiet until a fifth or less is left, then amber. The pill opens the usage page. */}

@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { activeTrial, trialSeconds } from '../../services/automation-trial.js';
 import { tryFetchYouTubeChannelVideos, type ParsedFeedVideo } from '../../integrations/scheduler.js';
 import { refreshCreatorProfile } from './channel-profile.js';
 import { formatTabCursors, parseTabCursors } from './youtube-source.js';
@@ -176,6 +177,7 @@ export async function scanWorkspaceChannels(params: {
   // Whether a broadcast first seen live now is clipped while live: the server's LIVE_CLIPPING switch and the plan.
   // Fixed per broadcast when it is first seen live, so a plan change midway never half-clips one.
   const { plan } = await effectivePlan(prisma, workspace);
+  const trial = !creatorId && !userId && !plan.watching ? await activeTrial(prisma, workspaceId) : null;
 
   const creators = await prisma.creatorAccount.findMany({
     where: {
@@ -190,6 +192,10 @@ export async function scanWorkspaceChannels(params: {
     },
   });
 
+  if (trial && trial.secondsUsed < trialSeconds && !creators.some(c => c.id === trial.creatorId)) {
+    const channel = await prisma.creatorAccount.findFirst({ where: { workspaceId, id: trial.creatorId, removedAt: null } });
+    if (channel) creators.push(channel);
+  }
   const detectedVideos: unknown[] = [];
   const unavailableChannels: string[] = [];
   let creatorsScanned = 0;
@@ -252,6 +258,10 @@ export async function scanWorkspaceChannels(params: {
     const picksOnly = !plan.watching && !firstLook;
 
     for (const video of videos) {
+      const preview = trial && creator.id === trial.creatorId ? trial : null;
+      if (preview && (!Number.isFinite(video.publishedAt?.getTime()) || video.publishedAt < preview.startedAt || video.publishedAt >= preview.expiresAt ||
+          video.streamStatus === 'LIVE' || video.streamStatus === 'FINALIZING' || video.kind === 'LIVE' ||
+          preview.secondsUsed >= trialSeconds)) continue;
       const { streamStatus, discoveryTab: _tab, kind: _kind, ...metadata } = video;
       const detectionStatus = streamStatus === 'LIVE' || streamStatus === 'FINALIZING' ? streamStatus : 'DETECTED';
       const previous = known.get(video.externalVideoId);
@@ -299,8 +309,9 @@ export async function scanWorkspaceChannels(params: {
       const kind = videoKind(video);
       // A channel can ask for its Shorts too ("Clip Shorts"); otherwise they wait for "Find moments".
       const shortForm = detectionStatus === 'DETECTED' && kind === 'SHORT' && !creator.clipShorts;
-      const waits = shortForm || picksOnly || old.has(video.externalVideoId) || (firstWorkerScan && (baselineOnly || video !== newestReplay)) ||
-        (firstFeedScan && video !== newestReplay) || publishedBeforeWatching(creator.watchStartedAt, video.publishedAt);
+      const waits = shortForm || (!preview && (picksOnly || old.has(video.externalVideoId) ||
+        (firstWorkerScan && (baselineOnly || video !== newestReplay)) ||
+        (firstFeedScan && video !== newestReplay) || publishedBeforeWatching(creator.watchStartedAt, video.publishedAt)));
       const created = await prisma.channelVideo.create({
         data: {
           ...metadata,
@@ -313,6 +324,7 @@ export async function scanWorkspaceChannels(params: {
           durationSec: video.durationSec ?? 0,
           detectionSource: !replayDiscoverySucceeded ? 'YOUTUBE_ATOM_FEED' : `${creator.platform}_REPLAY_MONITOR`,
           detectionStatus: detectionStatus === 'DETECTED' && waits ? 'SKIPPED' : detectionStatus,
+          trialRecording: Boolean(preview && !waits),
           ...(!plan.watching && detectionStatus === 'DETECTED' && !waits ? { requestedAt: new Date() } : {}),
           kind,
           ...(shortForm ? { automationError: shortFormMessage(video.durationSec) } : {}),

@@ -50,8 +50,15 @@ export function assertProductionConfig(service: Service, env = process.env) {
     }
     if (value('CREEM_API_KEY') && !/^creem_[\w-]{10,300}$/.test(value('CREEM_API_KEY'))) invalid.push('CREEM_API_KEY');
     if (value('CREEM_WEBHOOK_SECRET') && !/^[\w+/=-]{10,300}$/.test(value('CREEM_WEBHOOK_SECRET'))) invalid.push('CREEM_WEBHOOK_SECRET');
-    for (const name of ['CREEM_PRODUCT_STARTER', 'CREEM_PRODUCT_PRO', 'CREEM_PRODUCT_ENTERPRISE']) {
-      if (value(name) && !/^prod_[A-Za-z0-9_-]{2,80}$/.test(value(name))) invalid.push(name);
+    const productIds = new Set<string>();
+    for (const tier of ['STARTER', 'PRO', 'ENTERPRISE']) {
+      for (const suffix of ['', '_YEARLY']) {
+        const name = `CREEM_PRODUCT_${tier}${suffix}`;
+        const id = value(name);
+        if (!id) continue;
+        if (!/^prod_[A-Za-z0-9_-]{2,80}$/.test(id) || productIds.has(id)) invalid.push(name);
+        productIds.add(id);
+      }
     }
     if (value('SOURCE_CONNECTOR_WORKSPACE_ID') || value('SOURCE_CONNECTOR_INGRESS_TOKEN')) {
       requireValue('SOURCE_CONNECTOR_WORKSPACE_ID');

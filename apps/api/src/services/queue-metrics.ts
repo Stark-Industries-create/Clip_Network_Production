@@ -3,7 +3,30 @@ import type { PrismaClient } from '@prisma/client';
 import { MAX_RENDER_ATTEMPTS, RENDER_LEASE_MS } from '../engines/editing/render-clip.js';
 import { ASKED_FOR, MAY_ANALYZE, RUNNABLE_WORKSPACE } from '../engines/editing/source-automation.js';
 import { PAYING_WORKSPACE } from './paying.js';
-import { percentile, stageSummary } from './stage-stats.js';
+import { drainStageSamples, percentile, stageSummary } from './stage-stats.js';
+
+export async function flushStageHistory(prisma: PrismaClient) {
+  const batch = drainStageSamples();
+  if (!Object.keys(batch).length) return;
+  await prisma.stageBatch.create({ data: { worker: hostname().slice(0, 100), samplesJson: JSON.stringify(batch) } });
+}
+
+export async function stageHistory(prisma: PrismaClient, since: Date) {
+  const rows = await prisma.stageBatch.findMany({
+    where: { createdAt: { gte: since } }, orderBy: { createdAt: 'desc' }, take: 5001,
+    select: { samplesJson: true },
+  });
+  const merged = new Map<string, number[]>();
+  for (const row of rows.slice(0, 5000)) {
+    const data = JSON.parse(row.samplesJson) as Record<string, number[]>;
+    for (const [name, values] of Object.entries(data)) {
+      const list = merged.get(name) ?? [];
+      for (const value of values) list.push(value);
+      merged.set(name, list);
+    }
+  }
+  return { stages: stageSummary(merged), truncated: rows.length > 5000 };
+}
 
 export { percentile, recordDuration, recordStages, resetStageSamples, stageSummary } from './stage-stats.js';
 

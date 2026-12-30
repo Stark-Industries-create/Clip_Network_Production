@@ -181,6 +181,17 @@ export function validateSettings(values: Record<string, unknown>): string | null
     if (text.length > 500) return `${field.label} is too long.`;
     if (text && field.pattern && !field.pattern.test(text)) return `${field.label} does not look right${field.hint ? ` (expected ${field.hint})` : ''}.`;
   }
+  if (Object.keys(values).some(key => key.startsWith('CREEM_PRODUCT_'))) {
+    const products = new Set<string>();
+    for (const [key, field] of FIELDS) {
+      if (!key.startsWith('CREEM_PRODUCT_')) continue;
+      const next = Object.hasOwn(values, key) ? String(values[key] ?? '').trim() || baseEnv.get(key) : process.env[key];
+      const id = next?.trim();
+      if (!id) continue;
+      if (products.has(id)) return `${field.label} must use a separate product ID.`;
+      products.add(id);
+    }
+  }
   return null;
 }
 

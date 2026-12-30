@@ -86,6 +86,7 @@ interface AuthContextValue {
   switchWorkspace: (id: string) => void;
   /** What the signed-in person's role allows beyond reading, e.g. 'clip.review', 'clip.edit'. */
   permissions: string[];
+  checkoutAvailable?: boolean;
   plans: PlanDef[];
   devVerificationToken: string | null;
   theme: 'dark' | 'light';
@@ -114,6 +115,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [workspaceRole, setWorkspaceRole] = useState<string | null>(null);
   const [permissions, setPermissions] = useState<string[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceChoice[]>([]);
+  const [checkoutAvailable, setCheckoutAvailable] = useState<boolean>();
   const [plans, setPlans] = useState<PlanDef[]>([]);
   const [devVerificationToken, setDevVerificationToken] = useState<string | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
@@ -240,6 +242,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async function boot() {
       const plansRes = await apiRequest<PlanDef[]>('/api/v1/billing/plans');
       if (active && plansRes.ok && plansRes.json.data) {
+        setCheckoutAvailable(plansRes.json.meta?.checkoutAvailable !== false);
         setPlans(plansRes.json.data);
       }
       // Migration: a token left in localStorage by an older version is swapped once for the httpOnly
@@ -329,6 +332,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         workspaces,
         switchWorkspace,
         permissions,
+        checkoutAvailable,
         plans,
         devVerificationToken,
         theme,

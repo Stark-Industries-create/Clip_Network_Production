@@ -23,6 +23,7 @@ everyone in. "webcam" is a streamer's camera laid over a game or a screen, in pi
 1920x1080; "people" says whether people are what the picture shows, whatever the sound suggested.
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -124,6 +125,7 @@ def observe(model, source, start, end, edges=None, sizes=None, boxes=None, still
         "-vn", "-ac", "1", "-ar", "8000", "-f", "f32le", "-"
     ], timeout=20)
     audio = np.frombuffer(pcm, dtype=np.float32)
+    fast_portrait = os.getenv("PIPELINE_FAST_PORTRAIT_FRAMING") == "true"
     capture = cv2.VideoCapture(source)
     detector = cv2.FaceDetectorYN.create(model, "", (DETECT_WIDTH, DETECT_WIDTH*9//16), 0.7)
     previous = {}
@@ -144,23 +146,28 @@ def observe(model, source, start, end, edges=None, sizes=None, boxes=None, still
         if not ok:
             break
         height, width = image.shape[:2]
-        image = cv2.resize(image, (DETECT_WIDTH, max(1, round(height*DETECT_WIDTH/width))))
-        detector.setInputSize((DETECT_WIDTH, image.shape[0]))
+        # Portrait sources otherwise grow to 1280x2276. Keep landscape sampling unchanged.
+        capped = fast_portrait and height > width
+        sample_width = max(1, round(DETECT_WIDTH * width / height)) if capped else DETECT_WIDTH
+        sample_height = DETECT_WIDTH if capped else max(1, round(height * sample_width / width))
+        if (width, height) != (sample_width, sample_height):
+            image = cv2.resize(image, (sample_width, sample_height))
+        detector.setInputSize((sample_width, image.shape[0]))
         faces = detector.detect(image)[1]
         current, motion, centers, widths = {}, {}, {}, {}
         lefts, rights = [], []
         if boxes is not None:
-            boxes.append([tuple(float(v) for v in (f[0]/DETECT_WIDTH, f[1]/image.shape[0], f[2]/DETECT_WIDTH, f[3]/image.shape[0]))
-                          for f in ([] if faces is None else faces) if f[2] >= MIN_FACE*DETECT_WIDTH])
+            boxes.append([tuple(float(v) for v in (f[0]/sample_width, f[1]/image.shape[0], f[2]/sample_width, f[3]/image.shape[0]))
+                          for f in ([] if faces is None else faces) if f[2] >= MIN_FACE*sample_width])
         if stills is not None and frame_index % RATE == 0:
             stills.append(cv2.resize(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (640, 360), interpolation=cv2.INTER_AREA))
         for face in ([] if faces is None else faces):
             x, y, w, h = face[:4]
-            if w < MIN_FACE*DETECT_WIDTH:
+            if w < MIN_FACE*sample_width:
                 continue
-            lefts.append(float(x/DETECT_WIDTH))
-            rights.append(float((x+w)/DETECT_WIDTH))
-            cx = float((x+w/2)/DETECT_WIDTH)
+            lefts.append(float(x/sample_width))
+            rights.append(float((x+w)/sample_width))
+            cx = float((x+w/2)/sample_width)
             # Match spatially adjacent faces between samples.
             key = min(previous, key=lambda k: abs(k-cx), default=cx)
             if abs(key-cx) > SLOT_TOLERANCE:
@@ -173,7 +180,7 @@ def observe(model, source, start, end, edges=None, sizes=None, boxes=None, still
             patch -= patch.mean()
             current[key] = patch
             centers[key] = cx
-            widths[key] = float(w/DETECT_WIDTH)
+            widths[key] = float(w/sample_width)
             if key in previous:
                 motion[key] = float(np.abs(patch-previous[key]).mean())
         samples = audio[int(t*8000):int((t+1/RATE)*8000)]

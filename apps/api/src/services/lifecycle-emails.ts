@@ -1,7 +1,9 @@
+import { findPastDueSince, PAST_DUE_GRACE_MS } from '../billing-period.js';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { NotificationPreferencesSchema, planFor, SAAS_PLANS, type PlanTier } from '@clip-network/shared';
 import { isLiveEmailConfigured, sendTransactionalEmail, SUPPORT_EMAIL, type EmailClip, type EmailImage, type EmailStat } from '../integrations/email.js';
 import { emailClips, unsubscribeUrl } from './email-links.js';
+import { growthArm, growthCandidate, growthCopy, pageCampaigns } from './growth-campaigns.js';
 
 /**
  * Lifecycle emails (docs/FUNNEL_PLAN.md, phase 3), each sent at most once per person and key (LifecycleEmail):
@@ -93,8 +95,10 @@ export const NEAR_LIMIT_EMAIL = {
  * may have failed, or the person closed the page. So it says what is true and how to go on. The link goes straight back
  * to checkout (`again`), also for someone without a finished clip.
  */
-export function unfinishedCheckoutEmail(plan: 'STARTER' | 'PRO' | 'ENTERPRISE') {
+export function unfinishedCheckoutEmail(plan: 'STARTER' | 'PRO' | 'ENTERPRISE', interval: 'month' | 'year' = 'month', workspaceId?: string) {
   const name = SAAS_PLANS[plan].name;
+  const params = new URLSearchParams({ checkout: plan.toLowerCase(), again: '1', interval });
+  if (workspaceId) params.set('workspace', workspaceId);
   return {
     headline: `Your ${name} plan has not started yet`,
     message: [
@@ -103,7 +107,7 @@ export function unfinishedCheckoutEmail(plan: 'STARTER' | 'PRO' | 'ENTERPRISE') 
       'If the plan is not for you, ask within 14 days of paying and you get all your money back.',
     ].join('\n\n'),
     note: `Did you pay already, or is something not working? Reply to this email or write to ${SUPPORT_EMAIL}. This is the only reminder we send about it.`,
-    label: `Finish getting ${name}`, path: `/settings/billing?checkout=${plan.toLowerCase()}&again=1`,
+    label: `Finish getting ${name}`, path: `/settings/billing?${params}`,
   };
 }
 
@@ -181,19 +185,24 @@ export function wantsTips(prefsJson: string) {
   }
 }
 
-async function owners(prisma: PrismaClient, where: Prisma.UserWhereInput, take: number, now = new Date()): Promise<Owner[]> {
+async function owners(prisma: PrismaClient, where: Prisma.UserWhereInput, take: number, now = new Date(),
+  page?: { after?: string }): Promise<Owner[]> {
   const users = await prisma.user.findMany({
     where: { ...where, status: 'ACTIVE', emailVerifiedAt: { not: null }, deletionScheduledAt: null },
     select: {
       id: true, email: true, name: true, createdAt: true, notificationPrefsJson: true,
       memberships: {
-        where: { role: 'OWNER' }, take: 1,
+        where: { ...where.memberships?.some, role: 'OWNER' }, orderBy: { workspaceId: 'asc' }, take: 1,
         select: { workspace: { select: { id: true, name: true, autoApproveAfterHours: true, clipsUsedThisPeriod: true, monthlyClipLimit: true, planTier: true, createdAt: true, subscriptionStatus: true } } },
       },
     },
-    orderBy: { createdAt: 'asc' },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    ...(page?.after ? { cursor: { id: page.after }, skip: 1 } : {}),
     take,
   });
+  // Advance over the raw page even when every user opted out.
+  if (page && users.length === take) page.after = users[users.length - 1]!.id;
+  else if (page) delete page.after;
   return users.flatMap((u) => {
     const ws = u.memberships[0]?.workspace;
     if (!ws || !wantsTips(u.notificationPrefsJson)) return [];
@@ -205,39 +214,167 @@ async function owners(prisma: PrismaClient, where: Prisma.UserWhereInput, take: 
   });
 }
 
+async function winbackOwners(prisma: PrismaClient, where: Prisma.UserWhereInput, now: Date) {
+  const page: { after?: string } = {};
+  const pending: Owner[] = [];
+  do {
+    const batch = await owners(prisma, where, 200, now, page);
+    if (!batch.length) continue;
+    const claimed = await prisma.lifecycleEmail.findMany({
+      where: { key: 'winback', userId: { in: batch.map(owner => owner.userId) },
+        OR: [{ retryAt: null }, { retryAt: { gt: now } }, { attempts: { gte: 5 } },
+          { firstTryAt: { lt: new Date(now.getTime() - 23 * HOUR) } }] },
+      select: { userId: true },
+    });
+    const skip = new Set(claimed.map(row => row.userId));
+    pending.push(...batch.filter(owner => !skip.has(owner.userId)));
+  } while (page.after && pending.length < 200);
+  return pending.slice(0, 200);
+}
+
 /** The paid plan a CHECKOUT_STARTED event was for, or null. */
 function checkoutPlan(metadataJson: string) {
   try {
-    const { planTier } = JSON.parse(metadataJson) as { planTier?: unknown };
-    return planTier === 'STARTER' || planTier === 'PRO' || planTier === 'ENTERPRISE' ? planTier : null;
+    const { planTier, interval = 'month' } = JSON.parse(metadataJson) as { planTier?: unknown; interval?: unknown };
+    if (interval !== 'month' && interval !== 'year') return null;
+    if (planTier !== 'STARTER' && planTier !== 'PRO' && planTier !== 'ENTERPRISE') return null;
+    return { planTier, interval } as const;
   } catch {
     return null;
   }
 }
 
-/** Claims the key for this person; false when it was already sent (or another worker took it). */
-async function claim(prisma: PrismaClient, userId: string, key: string) {
+// Re-evaluate eligibility on every pass. Never reuse an uncertain provider key past its retry window.
+async function claim(prisma: PrismaClient, { userId, workspaceId }: Pick<Owner, 'userId' | 'workspaceId'>, key: string, now: Date) {
+  const retryAt = new Date(now.getTime() + 10 * 60_000);
+  const where = { userId_key: { userId, key } };
+  const previous = await prisma.lifecycleEmail.findUnique({ where });
+  if (previous) {
+    if (!previous.retryAt || previous.retryAt > now || previous.attempts >= 5 || previous.workspaceId !== workspaceId ||
+        !previous.firstTryAt || now.getTime() - previous.firstTryAt.getTime() > 23 * HOUR) return null;
+    const locked = await prisma.lifecycleEmail.updateMany({
+      where: { id: previous.id, attempts: previous.attempts, retryAt: { lte: now }, status: { in: ['PROCESSING', 'RETRY'] } },
+      data: { attempts: { increment: 1 }, status: 'PROCESSING', retryAt },
+    });
+    return locked.count ? { id: previous.id, attempts: previous.attempts + 1 } : null;
+  }
   try {
-    await prisma.lifecycleEmail.create({ data: { userId, key } });
-    return true;
+    return await prisma.lifecycleEmail.create({ data: { userId, workspaceId, key,
+      status: 'PROCESSING', attempts: 1, firstTryAt: now, retryAt } });
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') return false;
     throw error;
   }
 }
 
+const approvedTemplates = () => new Set((process.env['GROWTH_APPROVED_CAMPAIGNS'] ?? '').split(',')
+  .map(key => key.trim()).filter(key => Object.hasOwn(growthCopy, key)));
+
+async function* growthAudience(prisma: PrismaClient, now: Date) {
+  const page: { after?: string } = {};
+  do {
+    const batch = await owners(prisma, { memberships: {
+      some: { role: 'OWNER', workspace: { planTier: 'FREE', deletionScheduledAt: null,
+        clips: { some: { completedAt: { gte: new Date(+now - 14 * DAY) } } } } },
+      none: { role: 'OWNER', workspace: { planTier: { not: 'FREE' } } },
+    } }, 100, now, page);
+    if (!batch.length) continue;
+    const claimed = await prisma.lifecycleEmail.findMany({ where: {
+      userId: { in: batch.map(o => o.userId) }, key: { startsWith: 'growth-v1:' },
+      OR: [{ retryAt: null }, { retryAt: { gt: now } }, { attempts: { gte: 5 } },
+        { firstTryAt: { lt: new Date(+now - 23 * HOUR) } }],
+    }, select: { userId: true, key: true } });
+    const skip = new Set(claimed.map(row => row.userId + ':' + row.key));
+    const campaigns = await pageCampaigns(prisma, batch, now);
+    for (const owner of batch) {
+      const kind = campaigns.get(owner.userId);
+      if (!kind) continue;
+      const key = 'growth-v1:' + kind;
+      if (skip.has(owner.userId + ':' + key)) continue;
+      yield { owner, key, kind, arm: growthArm(owner.userId) };
+    }
+  } while (page.after);
+}
+
+export async function previewGrowthCampaigns(prisma: PrismaClient, now = new Date()) {
+  const enabled = approvedTemplates();
+  const rows = Object.fromEntries(Object.entries(growthCopy).map(([key, copy]) => [
+    key, { key, ...copy, enabled: enabled.has(key), offer: 0, holdout: 0 },
+  ]));
+  for await (const { kind, arm } of growthAudience(prisma, now)) rows[kind]![arm]++;
+  return { rows: Object.values(rows), configured: isLiveEmailConfigured() && Boolean(unsubscribeUrl('preview')) };
+}
+
+export function lifecycleLink(url: string, key: string) {
+  const link = new URL(url);
+  const source = key.startsWith('growth-') ? 'growth' : key.startsWith('digest') ? 'digest'
+    : key.startsWith('checkout') ? 'checkout' : key === 'winback' ? 'winback' : 'nudge';
+  link.searchParams.set('from', source);
+  return link.href;
+}
+
+export async function paymentReminders(prisma: PrismaClient, now: Date, send: Send, appUrl: string) {
+  if (process.env['GROWTH_PAYMENT_REMINDERS'] !== 'true') return 0;
+  const failures = await prisma.subscriptionInvoice.findMany({
+    where: { status: 'FAILED', providerMode: 'CREEM', amountCents: { gt: 0 },
+      createdAt: { lte: new Date(+now - 120 * HOUR), gt: new Date(+now - PAST_DUE_GRACE_MS) },
+      workspace: { subscriptionStatus: 'PAST_DUE', deletionScheduledAt: null } },
+    select: { workspaceId: true, id: true, createdAt: true },
+  });
+  let delivered = 0;
+  for (const failure of failures) {
+    const { workspaceId } = failure;
+    const since = await findPastDueSince(prisma, workspaceId);
+    if (!since || +since !== +failure.createdAt) continue;
+    const member = await prisma.workspaceMember.findFirst({
+      where: { workspaceId, role: 'OWNER', workspace: { subscriptionStatus: 'PAST_DUE', deletionScheduledAt: null },
+        user: { status: 'ACTIVE', emailVerifiedAt: { not: null }, deletionScheduledAt: null } },
+      orderBy: { createdAt: 'asc' },
+      select: { userId: true, user: { select: { email: true, notificationPrefsJson: true } }, workspace: { select: { name: true } } },
+    });
+    if (!member) continue;
+    try {
+      if (!NotificationPreferencesSchema.parse(JSON.parse(member.user.notificationPrefsJson)).billing) continue;
+    } catch { continue; }
+    const lease = await claim(prisma, { workspaceId, userId: member.userId }, 'payment-day5:' + failure.id, now);
+    if (!lease) continue;
+    const sent: Awaited<ReturnType<Send>> = await send({ kind: 'PAYMENT_FAILED', to: member.user.email,
+      workspaceName: member.workspace.name, actionUrl: appUrl + '/settings/billing', idempotencyKey: 'lifecycle/' + lease.id })
+      .catch(() => ({ delivered: false, mode: 'RESEND_LIVE' as const }));
+    const retry = !sent.delivered && !sent.error && lease.attempts < 5;
+    await prisma.lifecycleEmail.updateMany({ where: { id: lease.id, status: 'PROCESSING', attempts: lease.attempts },
+      data: { status: sent.delivered ? 'ACCEPTED' : retry ? 'RETRY' : 'FAILED',
+        retryAt: retry ? new Date(+now + lease.attempts * HOUR) : null,
+        ...(sent.delivered ? { sentAt: now, providerId: sent.providerId ?? null } : {}) } });
+    if (sent.delivered) delivered++;
+  }
+  return delivered;
+}
+
 export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(), send: Send = sendTransactionalEmail) {
   const appUrl = (process.env['PUBLIC_APP_URL'] ?? '').replace(/\/$/, '');
   if (!appUrl || (send === sendTransactionalEmail && !isLiveEmailConfigured())) return { nudges: 0, digests: 0, winbacks: 0, checkouts: 0 };
+  await paymentReminders(prisma, now, send, appUrl);
   const result = { nudges: 0, digests: 0, winbacks: 0, checkouts: 0 };
   const deliver = async (owner: Owner, key: string, headline: string, message: string, label: string, path: string, extra: { progress?: { step: number; label: string }; image?: EmailImage | undefined; stats?: EmailStat[]; statsIntro?: string; showWaiting?: boolean; replyTo?: string; note?: string } = {}) => {
-    if (!(await claim(prisma, owner.userId, key))) return false;
+    // Re-check the account after audience selection, including any unsubscribe during a long batch.
+    const recipient = await prisma.user.findFirst({
+      where: { id: owner.userId, status: 'ACTIVE', emailVerifiedAt: { not: null }, deletionScheduledAt: null,
+        email: owner.email, memberships: { some: { role: 'OWNER', workspaceId: owner.workspaceId,
+          workspace: { deletionScheduledAt: null, ...(key.startsWith('growth-v1:') || key === 'checkout-unfinished' ||
+            key === 'nudge-starter' ? { planTier: 'FREE' } : {}) } } } },
+      select: { notificationPrefsJson: true },
+    });
+    if (!recipient || !wantsTips(recipient.notificationPrefsJson)) return false;
+    const lease = await claim(prisma, owner, key, now);
+    if (!lease) return false;
     // Their own waiting clips when they have some; a failure here must not stop the email.
     const clips: EmailClip[] = extra.showWaiting ? await emailClips(prisma, owner.workspaceId, { waiting: true }).catch(() => []) : [];
     const stop = unsubscribeUrl(owner.userId);
-    const sent = await send({
+    const sent: Awaited<ReturnType<Send>> = await send({
+      idempotencyKey: `lifecycle/${lease.id}`,
       to: owner.email, kind: 'ACTIVITY', recipientName: owner.name, workspaceName: owner.workspaceName,
-      headline, message, footnote: TIPS_FOOTER, actionLabel: label, actionUrl: `${appUrl}${path}`,
+      headline, message, footnote: TIPS_FOOTER, actionLabel: label, actionUrl: process.env['GROWTH_COUNTER_SECRET'] ? lifecycleLink(appUrl + path, key) : appUrl + path,
       ...(extra.progress ? { progressStep: extra.progress.step, progressTotal: 3, progressLabel: extra.progress.label } : {}),
       ...(extra.image ? { image: extra.image } : {}),
       ...(extra.stats ? { stats: extra.stats } : {}),
@@ -246,23 +383,45 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
       ...(extra.note ? { note: extra.note } : {}),
       ...(extra.replyTo ? { replyTo: extra.replyTo } : {}),
       ...(stop ? { unsubscribeUrl: stop } : {}),
-    }).catch(() => ({ delivered: false }));
-    return sent.delivered;
+    }).catch(() => ({ delivered: false, mode: 'RESEND_LIVE' as const }));
+    const delay = [5, 30, 120, 720][lease.attempts - 1];
+    const retry = !sent.delivered && !sent.error && delay !== undefined;
+    const saved = await prisma.lifecycleEmail.updateMany({
+      where: { id: lease.id, status: 'PROCESSING', attempts: lease.attempts },
+      data: {
+        status: sent.delivered ? 'ACCEPTED' : retry ? 'RETRY' : 'FAILED',
+        retryAt: retry ? new Date(now.getTime() + delay * 60_000) : null,
+        ...(sent.delivered ? { sentAt: now, providerId: sent.providerId ?? null } : {}),
+      },
+    });
+    return sent.delivered && saved.count === 1;
   };
 
   // Onboarding nudges: accounts between one hour and twelve days old.
-  const fresh = await owners(prisma, { createdAt: { gte: new Date(now.getTime() - 12 * DAY), lte: new Date(now.getTime() - HOUR) } }, 500, now);
-  for (const owner of fresh) {
-    const [recordings, clipsReady, watchedChannels] = await Promise.all([
-      prisma.channelVideo.count({ where: { workspaceId: owner.workspaceId } }),
-      prisma.clipJob.count({ where: { workspaceId: owner.workspaceId, executionStatus: 'COMPLETED' } }),
-      prisma.creatorAccount.count({ where: { workspaceId: owner.workspaceId, watchNewRecordings: true } }),
+  const freshPage: { after?: string } = {};
+  do {
+    const fresh = await owners(prisma, { createdAt: { gte: new Date(now.getTime() - 12 * DAY), lte: new Date(now.getTime() - HOUR) } }, 250, now, freshPage);
+    if (!fresh.length) continue;
+    const workspaceId = { in: fresh.map(owner => owner.workspaceId) };
+    const [videos, clips, channels, prior] = await Promise.all([
+      prisma.channelVideo.groupBy({ by: ['workspaceId'], where: { workspaceId }, _count: true }),
+      prisma.clipJob.groupBy({ by: ['workspaceId'], where: { workspaceId, executionStatus: 'COMPLETED' }, _count: true }),
+      prisma.creatorAccount.groupBy({ by: ['workspaceId'], where: { workspaceId, watchNewRecordings: true }, _count: true }),
+      prisma.lifecycleEmail.findMany({ where: { userId: { in: fresh.map(o => o.userId) }, key: { startsWith: 'nudge-' },
+        OR: [{ retryAt: null }, { retryAt: { gt: now } }, { attempts: { gte: 5 } }] }, select: { userId: true, key: true } }),
     ]);
-    const key = nextNudge({ ageMs: now.getTime() - owner.createdAt.getTime(), recordings, clipsReady, watchedChannels, autopilot: owner.autopilot, automation: owner.automation });
-    if (!key) continue;
-    const nudge = NUDGES[key];
-    if (await deliver(owner, key, nudge.headline, nudge.message, nudge.label, nudge.path, { progress: { step: nudge.step, label: nudge.stepLabel }, image: nudge.image })) result.nudges += 1;
-  }
+    const counts = (rows: { workspaceId: string; _count: number }[]) => new Map(rows.map(r => [r.workspaceId, r._count]));
+    const recordings = counts(videos), ready = counts(clips), watched = counts(channels);
+    const skip = new Set(prior.map(r => r.userId + ':' + r.key));
+    for (const owner of fresh) {
+      const key = nextNudge({ ageMs: +now - +owner.createdAt, recordings: recordings.get(owner.workspaceId) ?? 0,
+        clipsReady: ready.get(owner.workspaceId) ?? 0, watchedChannels: watched.get(owner.workspaceId) ?? 0,
+        autopilot: owner.autopilot, automation: owner.automation });
+      if (!key || skip.has(owner.userId + ':' + key)) continue;
+      const nudge = NUDGES[key];
+      if (await deliver(owner, key, nudge.headline, nudge.message, nudge.label, nudge.path, { progress: { step: nudge.step, label: nudge.stepLabel }, image: nudge.image })) result.nudges += 1;
+    }
+  } while (freshPage.after);
 
   // Checkout opened over an hour ago, and still no plan. Older than a day is left alone: the moment has passed.
   const opened = await prisma.conversionEvent.findMany({
@@ -281,7 +440,7 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
     if (!plan) continue;
     // Paid and back on Free within the day (a refund): that checkout was finished.
     if (await prisma.conversionEvent.count({ where: { workspaceId: owner.workspaceId, eventName: 'SUBSCRIPTION_ACTIVATED', createdAt: { gte: event.createdAt } } })) continue;
-    const copy = unfinishedCheckoutEmail(plan);
+    const copy = unfinishedCheckoutEmail(plan.planTier, plan.interval, owner.workspaceId);
     if (await deliver(owner, 'checkout-unfinished', copy.headline, copy.message, copy.label, copy.path, { note: copy.note, replyTo: SUPPORT_EMAIL })) result.checkouts += 1;
   }
 
@@ -311,15 +470,34 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
 
   // Win-back: accounts older than 14 days with no sign-in and no clip made in the last 14 days. Once ever.
   const quietSince = new Date(now.getTime() - 14 * DAY);
-  const quiet = await owners(prisma, {
+  const quiet = await winbackOwners(prisma, {
     createdAt: { lte: quietSince },
     sessions: { none: { createdAt: { gte: quietSince } } },
     memberships: { some: { role: 'OWNER', workspace: { clips: { none: { createdAt: { gte: quietSince } } } } } },
-  }, 200);
+  }, now);
   for (const owner of quiet) {
     const waiting = await prisma.clipJob.count({ where: { workspaceId: owner.workspaceId, executionStatus: 'COMPLETED', approvalStatus: { in: ['AWAITING_APPROVAL', 'NEEDS_REVIEW'] } } });
     const copy = winbackEmail(waiting);
     if (await deliver(owner, 'winback', copy.headline, copy.message, copy.label, copy.path, { image: copy.image, showWaiting: waiting > 0 })) result.winbacks += 1;
+  }
+  // Only explicitly enabled templates may run. Existing nurture sequences take priority.
+  const enabled = approvedTemplates();
+  if (enabled.size) {
+    let attempts = 0;
+    for await (const { owner, kind, key, arm } of growthAudience(prisma, now)) {
+      if (!enabled.has(kind) || !unsubscribeUrl(owner.userId)) continue;
+      if (await growthCandidate(prisma, owner.workspaceId, owner.userId, now) !== kind) continue;
+      if (arm === 'holdout') {
+        await prisma.lifecycleEmail.upsert({ where: { userId_key: { userId: owner.userId, key } },
+          create: { userId: owner.userId, workspaceId: owner.workspaceId, key, status: 'HOLDOUT', sentAt: now }, update: {} });
+        continue;
+      }
+      const copy = growthCopy[kind];
+      const path = kind === 'unwatched' ? '/dashboard' :
+        '/settings/billing?checkout=starter&workspace=' + encodeURIComponent(owner.workspaceId);
+      if (await deliver(owner, key, copy.headline, copy.message, copy.label, path)) result.nudges++;
+      if (++attempts >= 10) break;
+    }
   }
   return result;
 }

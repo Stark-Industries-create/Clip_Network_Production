@@ -9,6 +9,8 @@
     "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "trends": "tsx scripts/trends.ts",
+    "bench:growth": "tsx scripts/bench-growth.ts",
+    "bench:exports": "node scripts/bench-exports.mjs",
     "render-qa": "tsx scripts/render-qa.ts"
   },
   "dependencies": {

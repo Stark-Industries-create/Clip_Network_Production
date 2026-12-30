@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { returnVisit } from '@/lib/return-visit';
 import { AppShell } from '@/components/layout/AppShell';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { DemoProjects } from '@/components/DemoProjects';
@@ -12,6 +14,7 @@ import { YourTurn } from '@/components/home/YourTurn';
 import { InviteNudge } from '@/components/home/InviteNudge';
 import { PipelineList, usePipelineStatus } from '@/components/PipelineStatus';
 import { SetupChecklist } from '@/components/SetupChecklist';
+import { WorkspaceOffer } from '@/components/home/WorkspaceOffer';
 import { Button } from '@/components/ui/button';
 import { PageStack } from '@/components/ui/section';
 import { Skeleton, SkeletonRegion } from '@/components/ui/skeleton';
@@ -42,7 +45,20 @@ const FULL_READ_EVERY_MS = 120_000;
  * (paste a link), and what goes on by itself (with a way to stop it). Everything else lives on its own page.
  */
 export default function DashboardPage() {
-  const { token, notify, permissions } = useAuth();
+  const { token, notify, permissions, user, workspace } = useAuth();
+  const [highlights, setHighlights] = useState<{ downloaded: boolean; waiting: number } | null>(null);
+  useEffect(() => {
+    setHighlights(null);
+    if (!token || !workspace || !user) return;
+    let live = true;
+    const { since, acknowledge } = returnVisit(user.id, workspace.id);
+    void apiRequest<{ downloaded: boolean; waiting: number }>(`/api/v1/workspace/highlights?since=${since}`, { token }).then(res => {
+      if (!live || !res.ok || !res.json.data) return;
+      setHighlights(res.json.data);
+      acknowledge();
+    }).catch(() => {});
+    return () => { live = false; };
+  }, [token, user?.id, workspace?.id]);
   const [recordings, setRecordings] = useState<PickableRecording[]>([]);
   const [counts, setCounts] = useState<StateCounts | null>(null);
   // The workspace's clip counts and recent approval and post times (null until the first answer).
@@ -171,6 +187,10 @@ export default function DashboardPage() {
   return (
     <AppShell title="Home">
       <PageStack className="space-y-10">
+        {canReview && highlights && highlights.waiting > 0 && <div className="flex items-center justify-between gap-3 text-sm">
+          <p>While you were away, {highlights.waiting} new {highlights.waiting === 1 ? 'clip became' : 'clips became'} ready for review.</p>
+          <Button variant="outline" size="sm" asChild><Link href="/approvals">Review</Link></Button>
+        </div>}
         {loadFailed && (
           <div role="alert" className="flex items-center justify-between gap-3 rounded-md border border-border bg-card p-3 text-sm">
             <span>Part of this page could not load.</span>
@@ -193,11 +213,12 @@ export default function DashboardPage() {
           <SetupChecklist clipsReady={completed} approved={approved} toPick={untouched(recordings).length > 0} making={(summary?.inProgress ?? 0) > 0} />
         )}
         <PipelineList />
+        {loaded && completed > 0 && <WorkspaceOffer />}
         <GoingOutList rows={queue} busy={cancelling} canCancel={canSchedule} onCancel={(row) => void cancelPosts(row)} />
         <LatestClipsWall clips={latest} />
         <RecordingsToPick recordings={recordings} />
         {/* The invite offer after the first post (growth plan, referral loop): last, so it never sits above work. */}
-        {loaded && <InviteNudge posted={summary?.posted ?? 0} />}
+        {loaded && <InviteNudge posted={Math.max(summary?.posted ?? 0, approved, Number(Boolean(highlights?.downloaded)))} />}
       </PageStack>
     </AppShell>
   );

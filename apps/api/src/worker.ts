@@ -33,7 +33,7 @@ import { runDeletionPass } from './services/data-deletion.js';
 import { runApprovalReminders } from './services/approval-reminder.js';
 import { runLifecycleEmails } from './services/lifecycle-emails.js';
 import { runReferralRewards } from './services/referrals.js';
-import { queueMetrics, recordWorkerStages, stageSummary } from './services/queue-metrics.js';
+import { flushStageHistory, queueMetrics, recordWorkerStages, stageSummary } from './services/queue-metrics.js';
 import { startMediaRetention } from './services/media-retention.js';
 import { startUptimePings } from './services/uptime-ping.js';
 import { installProcessErrorHandlers, reportError } from './services/error-monitor.js';
@@ -199,6 +199,11 @@ setInterval(pruneRanking, 24 * 3_600_000).unref();
 // Queue health once a minute: every worker logs its own stage times; upkeep workers add the shared queue snapshot
 // (depth, oldest wait, running jobs, replicas). The same snapshot is on GET /api/v1/admin/queue.
 const queueMetricsTimer = setInterval(() => {
+  void flushStageHistory(prisma).catch(error => console.error('Stage history write failed', logSafeError(error)));
+  if (upkeep && new Date().getUTCMinutes() === 0) {
+    void prisma.stageBatch.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 30 * 86400_000) } } })
+      .catch(error => console.error('Stage retention failed', logSafeError(error)));
+  }
   void (upkeep ? queueMetrics(prisma) : Promise.resolve(null))
     .then((queue) => log({ event: 'QUEUE_METRICS', activeTasks: pool?.activeTasks() ?? 0, concurrency, ...(queue ? { queue } : {}), stages: stageSummary() }))
     .catch((error) => console.error('Queue metrics failed', logSafeError(error)));
@@ -279,6 +284,7 @@ async function shutdown(signal: string) {
     const [released, releasedRenders] = await Promise.all([releaseRunningAnalyses().catch(() => 0), releaseRunningRenders().catch(() => 0)]);
     log({ event: 'SHUTDOWN_DEADLINE', deadlineMs: SHUTDOWN_DEADLINE_MS, activeTasks: pool?.activeTasks() ?? 0, releasedAnalyses: released, releasedRenders });
   }
+  await flushStageHistory(prisma).catch(error => console.error('Stage history write failed', logSafeError(error)));
   await prisma.$disconnect().catch(() => undefined);
   process.exit(0);
 }

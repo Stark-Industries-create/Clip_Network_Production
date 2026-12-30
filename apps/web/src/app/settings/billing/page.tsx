@@ -12,7 +12,7 @@ import { BillingView } from '@/components/SaasAccountViews';
 import { Skeleton, SkeletonRegion } from '@/components/ui/skeleton';
 
 export default function SettingsBillingPage() {
-  const { token, user, workspace, plans, refreshSession, notify } = useAuth();
+  const { token, user, workspace, plans, checkoutAvailable, refreshSession, notify } = useAuth();
   const router = useRouter();
   // Someone who picked a paid plan before signing up comes here before onboarding: once Creem takes the
   // payment, carry on to the first clip (the plan itself updates when the webhook lands).
@@ -71,6 +71,7 @@ export default function SettingsBillingPage() {
           token={token}
           workspace={workspace}
           plans={plans}
+          checkoutAvailable={checkoutAvailable}
           onWorkspaceUpdated={refreshSession}
           onNotify={(m) => notify(m, 'success')}
           onError={(m) => notify(m, 'error')}

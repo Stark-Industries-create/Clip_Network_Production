@@ -66,7 +66,15 @@ export async function runReferralRewards(prisma: PrismaClient, now = new Date())
       if (!claimed.count) return false;
       const earned = await tx.workspace.count({ where: { referredByWorkspaceId: referrerId, referralRewardedAt: { gte: monthStart } } });
       // `earned` includes this one, so the referrer is paid for the first MAX_REWARDS_PER_MONTH of the month.
-      if (earned <= MAX_REWARDS_PER_MONTH) await tx.workspace.updateMany({ where: { id: referrerId }, data: grant });
+      if (earned <= MAX_REWARDS_PER_MONTH) {
+        await tx.workspace.update({ where: { id: referrerId }, data: grant });
+        const owners = await tx.workspaceMember.findMany({ where: { workspaceId: referrerId, role: 'OWNER' }, select: { userId: true } });
+        if (owners.length) await tx.notification.createMany({ data: owners.map(({ userId }) => ({
+          workspaceId: referrerId, userId, kind: 'REFERRAL_REWARDED', dedupeKey: `referral:${ws.id}`,
+          title: 'Your friend made their first clip', body: `You both earned ${REFERRAL_BONUS} extra clips.`,
+          link: '/settings/invite', emailStatus: 'SKIPPED',
+        })) });
+      }
       return true;
     });
     if (done) rewarded += 1;

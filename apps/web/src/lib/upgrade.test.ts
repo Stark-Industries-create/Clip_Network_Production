@@ -1,7 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import { checkoutHref, parsePlanParam, quotaLeft, resetDay, safeReturnPath, upgradeHref } from './upgrade';
+import { inviteInstead, checkoutHref, checkoutInterval, parsePlanParam, quotaLeft, resetDay, safeReturnPath, upgradeHref } from './upgrade';
 
 describe('Upgrade links', () => {
+  it('offers referrals only when checkout is unavailable and payment is not overdue', () => {
+    expect(inviteInstead(false)).toBe(true);
+    expect(inviteInstead(true)).toBe(false);
+    expect(inviteInstead(false, true)).toBe(false);
+  });
+  it('restores annual checkout only for the intended workspace and an available annual product', () => {
+    const params = new URLSearchParams('workspace=a&interval=year');
+    expect(checkoutInterval(params, 'a', true)).toBe('year');
+    expect(checkoutInterval(params, 'b', true)).toBeNull();
+    expect(checkoutInterval(params, 'a', false)).toBeNull();
+    expect(checkoutInterval(new URLSearchParams('interval=other'), 'a', true)).toBeNull();
+    expect(checkoutInterval(new URLSearchParams('again=1'), 'a', false)).toBe('month');
+  });
   it('reads a paid plan from a pricing link in any case, and ignores Free and unknown plans', () => {
     expect(parsePlanParam('pro')).toBe('PRO');
     expect(parsePlanParam(' Starter ')).toBe('STARTER');

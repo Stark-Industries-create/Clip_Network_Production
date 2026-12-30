@@ -16,6 +16,7 @@ import { PlanPicker } from '@/components/PlanPicker';
 import { DownloadQuality } from '@/components/clips/DownloadQuality';
 import { QuickJump } from '@/components/layout/QuickJump';
 import { SidebarDrawer, SidebarRail } from '@/components/layout/AppSidebar';
+import { returnVisit } from '@/lib/return-visit';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { needsTerms, TermsStep } from '@/components/auth/TermsStep';
 import { showsNewClip } from '@/components/layout/new-clip';
@@ -68,6 +69,13 @@ export function AppShell({
   const pathname = usePathname();
   const router = useRouter();
   const { booting, user, workspace, workspaceRole, workspaces, switchWorkspace, permissions } = useAuth();
+  useEffect(() => {
+    if (!user || !workspace) return;
+    const visit = () => { if (document.visibilityState === 'visible') returnVisit(user.id, workspace.id); };
+    visit();
+    document.addEventListener('visibilitychange', visit);
+    return () => document.removeEventListener('visibilitychange', visit);
+  }, [user?.id, workspace?.id, pathname]);
   // One place to start a clip on every page, always the last thing in the header (see new-clip.ts).
   const newClip = !requireSuperAdmin && showsNewClip(pathname ?? '', permissions);
   const [drawerOpen, setDrawerOpen] = useState(false);

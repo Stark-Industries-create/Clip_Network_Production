@@ -1,4 +1,5 @@
 import type { PrismaClient } from '@prisma/client';
+import { trialsEnabled, trialSeconds, trialWhere } from '../services/automation-trial.js';
 import { logSafeError } from '../engines/distribution/pipeline.js';
 import { decodeXml } from './storage.js';
 import { youTubeFetch } from '../engines/editing/yt-dlp-access.js';
@@ -110,6 +111,7 @@ export function startBackgroundMonitorScheduler(
       const workspaces = await prisma.workspace.findMany({
         // Held recordings count too: a workspace that only pastes replays watches no channel, but its holds must resume.
         where: { deletionScheduledAt: null, OR: [{ creators: { some: { autoMonitorEnabled: true, watchNewRecordings: true } } }, { publishPosts: { some: { status: 'SUBMITTED' } } }, { channelVideos: { some: { planHold: { not: null } } } },
+          ...(trialsEnabled() ? [{ planTier: 'FREE', automationTrial: { is: { ...trialWhere(new Date()), secondsUsed: { lt: trialSeconds } } } }] : []),
           // Automatic recordings still waiting on a channel nobody watches now: the tick sets them aside on a plan without watching.
           { channelVideos: { some: { detectionStatus: 'DETECTED', clipJobId: null, requestedAt: null } } }] },
         select: { id: true },

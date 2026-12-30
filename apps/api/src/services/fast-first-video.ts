@@ -28,6 +28,14 @@ const read = (json: string): { sourceId?: string; sec?: number } => {
   try { return JSON.parse(json) as { sourceId?: string; sec?: number }; } catch { return {}; }
 };
 
+export async function transcriptionBudget(prisma: PrismaClient, now = new Date()) {
+  const events = await prisma.conversionEvent.findMany({
+    where: { eventName: FAST_FIRST_EVENT, createdAt: { gte: getUtcBillingMonthStart(now) } }, select: { metadataJson: true },
+  });
+  const seconds = events.reduce((sum, event) => sum + (read(event.metadataJson).sec ?? 0), 0);
+  return { capHours: freeTranscriptionHours(), bookedHours: Math.round(seconds / 36) / 100 };
+}
+
 export interface FastFirstBooking {
   /** Seconds of audio booked: the most this video may send. */
   budgetSec: number;

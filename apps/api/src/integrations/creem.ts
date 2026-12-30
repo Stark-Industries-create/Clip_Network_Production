@@ -57,7 +57,7 @@ async function creem<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: u
   const key = creemApiKey();
   if (!key) throw new CreemApiError(0, 'Creem is not set up.');
   const response = await fetchImpl(`${apiBase()}${path}`, {
-    method,
+    method, redirect: 'error',
     headers: { 'x-api-key': key, 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     signal: AbortSignal.timeout(20_000),
@@ -96,7 +96,7 @@ const sellsPlan = (product: CreemProduct, tier: PaidTier, interval: BillingInter
   product.billing_type === 'recurring' && product.billing_period === (interval === 'year' ? 'every-year' : 'every-month')
   && product.currency?.toUpperCase() === 'USD' && product.price === priceCents(tier, interval);
 
-const resolvedProducts = new Map<PaidTier, string>();
+let resolvedProducts = new Map<PaidTier, string>();
 let resolvedFor = '';
 
 function configuredProductId(tier: PaidTier, interval: BillingInterval) {
@@ -115,7 +115,7 @@ export function creemProductInterval(productId: string | null | undefined): Bill
   if (!productId) return null;
   for (const tier of PAID_TIERS) {
     if (productId === configuredProductId(tier, 'year')) return 'year';
-    if (productId === configuredProductId(tier, 'month') || productId === resolvedProducts.get(tier)) return 'month';
+    if (productId === configuredProductId(tier, 'month') || productId === productCache().get(tier)) return 'month';
   }
   return null;
 }
@@ -124,7 +124,7 @@ function productCache() {
   // A different key (another store or mode) has different products.
   const key = creemApiKey() ?? '';
   if (key !== resolvedFor) {
-    resolvedProducts.clear();
+    resolvedProducts = new Map<PaidTier, string>();
     resolvedFor = key;
   }
   return resolvedProducts;
@@ -189,7 +189,7 @@ export function resolvePlanTierFromCreemProduct(product: string | CreemProduct |
   if (!product) return null;
   const id = typeof product === 'string' ? product : product.id;
   for (const tier of PAID_TIERS) {
-    if (id === configuredProductId(tier, 'month') || id === configuredProductId(tier, 'year') || id === resolvedProducts.get(tier)) return tier;
+    if (id === configuredProductId(tier, 'month') || id === configuredProductId(tier, 'year') || id === productCache().get(tier)) return tier;
   }
   if (typeof product === 'string') return null;
   return PAID_TIERS.find((tier) => sellsPlan(product, tier, 'month') || sellsPlan(product, tier, 'year')) ?? null;
@@ -328,6 +328,20 @@ export async function createCreemWebhook(publicApiUrl: string) {
     if (hook.url === url && hook.status !== 'disabled') await creem('PATCH', `/webhooks/${encodeURIComponent(hook.id)}`, { status: 'disabled' });
   }
   return { url, secret, id: created.id };
+}
+
+export async function verifyCreemTestCatalog() {
+  if (creemEnvironment() !== 'test') throw new Error('A Creem test key is required.');
+  const items = await listProducts();
+  return PAID_TIERS.flatMap(tier => (['month', 'year'] as const).map(interval => {
+    const configured = configuredProductId(tier, interval);
+    const matches = items.filter(item => sellsPlan(item, tier, interval));
+    const status = configured ? (matches.some(item => item.id === configured) ? 'verified' : 'mismatch')
+      : interval === 'year' ? 'not configured'
+      : !matches.length ? 'missing' : matches.length === 1 || matches.some(item => item.external_id === externalId(tier))
+        ? 'verified' : 'ambiguous';
+    return { tier, interval, status };
+  }));
 }
 
 /** Confirms the key works. */

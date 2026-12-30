@@ -121,14 +121,16 @@ RUN if [ "$ENABLE_REMOTION" = true ]; then apt-get update && apt-get install -y 
  && CLIP_MOTION_BUILD=/opt/clip-motion node apps/api/scripts/motion/render.mjs \
  && rm -rf /var/lib/apt/lists/*; fi
 ENV CLIP_MOTION_ENABLED=$ENABLE_REMOTION
-# MediaPipe Tasks (YAMNet sound events without TensorFlow) is installed without its own dependencies: it asks for the
-# GUI build of OpenCV, which would replace the pinned headless one. libegl1 and libgles2 are loaded even on CPU.
-RUN apt-get update && apt-get install -y --no-install-recommends curl python3 python3-venv libegl1 libgles2 \
+# MediaPipe requires contrib OpenCV. Install a single cv2 provider and its runtime libraries.
+ENV XDG_CACHE_HOME=/home/app/.cache
+RUN apt-get update && apt-get install -y --no-install-recommends curl python3 python3-venv libegl1 libgles2 libgl1 libglib2.0-0 libportaudio2 \
  && rm -rf /var/lib/apt/lists/* \
+ && install -d -o app -g app /home/app/.cache \
  && python3 -m venv /opt/clip-python \
- && /opt/clip-python/bin/pip install --no-cache-dir 'yt-dlp[default]==2026.10.26' 'opencv-python-headless==4.14.0.94' 'bgutil-ytdlp-pot-provider==2.0.2' \
- && /opt/clip-python/bin/pip install --no-cache-dir --no-deps 'mediapipe==1.5.0' \
- && /opt/clip-python/bin/pip install --no-cache-dir 'absl-py==2.5.1' 'flatbuffers==26.12.11' 'certifi==2026.11.20' 'matplotlib==3.11.2'
+ && /opt/clip-python/bin/pip install --no-cache-dir 'yt-dlp[default]==2026.10.26' 'bgutil-ytdlp-pot-provider==2.0.2' \
+    'mediapipe==1.5.0' 'opencv-contrib-python==4.14.0.94' 'sounddevice~=0.5.0' 'flatbuffers==25.12.19' \
+    'absl-py==2.5.1' 'certifi==2026.11.20' 'matplotlib==3.11.2' \
+ && /opt/clip-python/bin/pip check
 COPY --from=whisper /build/out/bin/whisper-cli /usr/local/bin/whisper-cli
 RUN mkdir -p /opt/clip-models \
  && curl -fsSL --retry 6 --retry-all-errors --retry-max-time 300 -o /opt/clip-models/base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin \

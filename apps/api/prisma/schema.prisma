@@ -83,6 +83,7 @@ model Session {
 }
 
 model Workspace {
+  automationTrial AutomationTrial?
   id                    String    @id @default(uuid())
   name                  String
   slug                  String    @unique
@@ -215,6 +216,7 @@ model ConversionEvent {
   workspace Workspace? @relation(fields: [workspaceId], references: [id], onDelete: SetNull)
 
   @@index([eventName])
+  @@index([workspaceId, eventName, createdAt])
   @@index([workspaceId])
 }
 
@@ -504,6 +506,7 @@ model PublishPost {
 }
 
 model ChannelVideo {
+  trialRecording Boolean @default(false)
   id                      String    @id @default(uuid())
   workspaceId             String
   creatorId               String
@@ -1216,12 +1219,40 @@ model ChatActivity {
 /// admin approves them, after which that email can create an account.
 /// Lifecycle emails sent (services/lifecycle-emails.ts): one row per person and email key, so each goes once.
 model LifecycleEmail {
+  status      String    @default("ACCEPTED")
+  attempts    Int       @default(0)
+  retryAt     DateTime?
+  workspaceId String?
+  providerId  String?
+  firstTryAt  DateTime?
   id     String   @id @default(uuid())
   userId String
   key    String // e.g. nudge-replay, digest:2026-12-14, winback
   sentAt DateTime @default(now())
 
   @@unique([userId, key])
+}
+
+model AutomationTrial {
+  workspaceId String @id
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  creatorId String
+  startedAt DateTime @default(now())
+  expiresAt DateTime
+  stoppedAt DateTime?
+  clipsUsed Int @default(0)
+  secondsUsed Float @default(0)
+
+  @@index([expiresAt])
+}
+
+model StageBatch {
+  id String @id @default(uuid())
+  worker String
+  samplesJson String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model WaitlistEntry {
@@ -1284,4 +1315,13 @@ model ClipSeries {
 
   @@index([workspaceId])
   @@index([channelVideoId])
+}
+
+model GrowthCounter {
+  day String
+  kind String
+  bucket String
+  hits Int @default(0)
+
+  @@id([day, kind, bucket])
 }

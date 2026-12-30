@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { growthCandidate, growthCopy } from './services/growth-campaigns.js';
+import { trialClips, trialSeconds, trialsEnabled } from './services/automation-trial.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import { PrismaClient } from '@prisma/client';
@@ -55,6 +57,7 @@ import {
   scheduleCreemCancellation,
   verifyCreemWebhook,
 } from './integrations/creem.js';
+import { countVisit } from './services/growth-counters.js';
 import { handleCreemEvent } from './services/creem-billing.js';
 import { signupAttribution } from './services/signup-attribution.js';
 import { linkReferral, referralSummary } from './services/referrals.js';
@@ -289,11 +292,19 @@ export function buildServer(prisma: PrismaClient, options: {
       const recent = await prisma.conversionEvent.findFirst({
         where: { workspaceId: ctx.workspaceId, eventName: 'LIMIT_REACHED', createdAt: { gte: since } }, select: { id: true },
       });
-      if (recent) return;
       let code: string | null = null;
+      let feature: unknown;
       if (typeof payload === 'string') {
-        try { code = (JSON.parse(payload) as { errorCode?: string }).errorCode ?? null; } catch { /* not JSON */ }
+        try {
+          const body = JSON.parse(payload);
+          code = body.errorCode ?? null;
+          feature = body.feature;
+        } catch { /* not JSON */ }
       }
+      if (feature === 'WATCH' || feature === 'AUTOPILOT' || feature === 'SCHEDULE') {
+        await trackConversion(feature === 'SCHEDULE' ? 'SCHEDULING_ATTEMPTED' : 'AUTOMATION_ATTEMPTED', ctx.workspaceId, { feature });
+      }
+      if (recent) return;
       await trackConversion('LIMIT_REACHED', ctx.workspaceId, { errorCode: code, path: request.routeOptions?.url ?? null });
     } catch (error) {
       request.log.warn({ err: error }, 'Recording a plan limit hit failed');
@@ -396,9 +407,16 @@ export function buildServer(prisma: PrismaClient, options: {
     };
   });
 
+  app.post('/api/v1/internal/growth-count', async (request, reply) => {
+    const secret = process.env['GROWTH_COUNTER_SECRET'];
+    if (!secret || request.headers['x-growth-key'] !== secret) return reply.code(404).send();
+    return reply.code(await countVisit(prisma, request.body) ? 204 : 400).send();
+  });
+
   app.get('/api/v1/billing/plans', async () => ({
     success: true,
     data: Object.values(SAAS_PLANS),
+    meta: { checkoutAvailable: isCreemConfigured() },
   }));
 
   // ============================================================================
@@ -1053,6 +1071,25 @@ export function buildServer(prisma: PrismaClient, options: {
   registerWaitlistRoutes(app, prisma, logAudit);
 
   // The workspace's invite link and how many people it brought (services/referrals.ts).
+  app.get('/api/v1/workspace/highlights', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'VIEWER');
+    if (!ctx) return;
+    const { workspaceId } = ctx;
+    const now = new Date();
+    const month = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const last = Number((request.query as { since?: string }).since);
+    const away = Number.isFinite(last) && last > 0 && last <= now.getTime() - 3 * 86400000;
+    const [download, waiting, made, posted] = await Promise.all([
+      prisma.conversionEvent.findFirst({ where: { workspaceId, eventName: 'CLIP_DOWNLOADED' }, select: { id: true } }),
+      away ? prisma.clipJob.count({ where: { workspaceId, executionStatus: 'COMPLETED', archivedAt: null,
+        completedAt: { gt: new Date(last) }, approvalStatus: { in: ['AWAITING_APPROVAL', 'NEEDS_REVIEW'] } } }) : 0,
+      prisma.clipJob.count({ where: { workspaceId, executionStatus: 'COMPLETED', completedAt: { gte: month } } }),
+      prisma.publishPost.groupBy({ by: ['clipJobId'], where: { workspaceId, publishedAt: { gte: month },
+        status: { in: ['PUBLISHED_LIVE', 'PUBLISHED'] } } }),
+    ]);
+    return { success: true, data: { downloaded: Boolean(download), waiting, made, posted: posted.length } };
+  });
+
   app.get('/api/v1/referrals', async (request, reply) => {
     const ctx = await requireAuth(prisma, request, reply, 'CLIENT');
     if (!ctx) return;
@@ -1145,6 +1182,96 @@ export function buildServer(prisma: PrismaClient, options: {
     }
     return { periodStart: periodStart.toISOString(), clipsMade, clipsPosted: posts.length, views };
   }
+
+  app.post('/api/v1/billing/automation-trial', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'OWNER');
+    if (!ctx) return;
+    const workspaceId = ctx.workspaceId;
+    const { action, creatorId } = (request.body ?? {}) as { action?: string; creatorId?: string };
+    if (action === 'stop') {
+      const stopped = await prisma.automationTrial.updateMany({ where: { workspaceId, stoppedAt: null }, data: { stoppedAt: new Date() } });
+      if (stopped.count) await trackConversion('AUTOMATION_TRIAL_STOPPED', workspaceId);
+      return { success: true };
+    }
+    if (!trialsEnabled() || action !== 'start' || typeof creatorId !== 'string') {
+      return reply.status(400).send({ success: false, error: 'Preview unavailable.' });
+    }
+    const eligible = await prisma.creatorAccount.findFirst({ where: {
+      id: creatorId, workspaceId, removedAt: null, platform: { in: ['YOUTUBE', 'TWITCH', 'KICK'] },
+      workspace: { planTier: 'FREE', deletionScheduledAt: null },
+      clips: { some: { executionStatus: 'COMPLETED' } },
+    }, select: { id: true } });
+    if (!eligible) return reply.status(403).send({ success: false, error: 'Choose a channel with a completed clip.' });
+    const expiresAt = new Date(Date.now() + 7 * 86400_000);
+    const started = await prisma.automationTrial.createMany({ data: [{ workspaceId, creatorId, expiresAt }] })
+      .catch(error => {
+        if (error?.code === 'P2002') return null;
+        throw error;
+      });
+    if (!started) return reply.status(409).send({ success: false, error: 'This workspace already used its preview.' });
+    await trackConversion('AUTOMATION_TRIAL_STARTED', workspaceId);
+    return { success: true, data: { expiresAt } };
+  });
+
+  app.get('/api/v1/billing/offer', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'ADMIN');
+    if (!ctx) return;
+    const none = { success: true, data: null };
+    if (!trialsEnabled() && process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
+    const recent = await prisma.conversionEvent.findMany({
+      where: { workspaceId: ctx.workspaceId, eventName: { in: ['UPGRADE_OFFER_SHOWN', 'UPGRADE_OFFER_DISMISSED'] },
+        createdAt: { gte: new Date(Date.now() - 7 * 86400_000) } },
+      orderBy: { createdAt: 'desc' }, select: { createdAt: true, eventName: true }, take: 3,
+    });
+    const suppressed = recent.length >= 3 || recent.some(e => e.eventName === 'UPGRADE_OFFER_DISMISSED' ||
+      Date.now() - e.createdAt.getTime() < 86400_000);
+    if (trialsEnabled()) {
+      const trial = await prisma.automationTrial.findUnique({ where: { workspaceId: ctx.workspaceId } });
+      const channel = await prisma.creatorAccount.findFirst({ where: {
+        workspaceId: ctx.workspaceId, removedAt: null, platform: { in: ['YOUTUBE', 'TWITCH', 'KICK'] },
+        workspace: { planTier: 'FREE', deletionScheduledAt: null, members: { some: { role: 'OWNER', userId: ctx.userId } } },
+        ...(trial ? { id: trial.creatorId } : { clips: { some: { executionStatus: 'COMPLETED' } } }),
+      }, select: { id: true, displayName: true }, orderBy: { createdAt: 'desc' } });
+      if (channel && trial && !trial.stoppedAt && (trial.clipsUsed >= trialClips ||
+          trial.secondsUsed >= trialSeconds || trial.expiresAt <= new Date())) {
+        if (suppressed || !trial.clipsUsed || process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true' ||
+          Date.now() - +trial.expiresAt > 7 * 86400_000 ||
+          await prisma.conversionEvent.findFirst({ where: { workspaceId: ctx.workspaceId,
+            eventName: { in: ['CHECKOUT_STARTED', 'SUBSCRIPTION_ACTIVATED'] },
+            createdAt: { gte: new Date(Date.now() - 86400_000) } }, select: { id: true } })) return none;
+        return { success: true, data: { kind: 'trial-ended',
+          headline: `Keep clipping new recordings from ${channel.displayName}`,
+          message: `Your free preview used ${trial.clipsUsed} of ${trialClips} clips. Starter includes automatic clipping for $${SAAS_PLANS.STARTER.priceMonthlyUsd} a month. You haven’t been charged for the preview.`,
+          label: 'See Starter' } };
+      }
+      if (channel && trial && !trial.stoppedAt) {
+        return { success: true, data: { kind: 'trial-active', creatorId: channel.id,
+          headline: `Automatic clipping preview for ${channel.displayName}`,
+          message: `${trial.clipsUsed} of ${trialClips} clips and ${Math.ceil(trial.secondsUsed / 60)} of ${trialSeconds / 60} minutes used. Ends ${trial.expiresAt.toISOString().slice(0, 10)} UTC. No automatic payment.`,
+          label: 'Stop preview' } };
+      }
+      if (channel && !trial && !suppressed) return { success: true, data: { kind: 'trial', creatorId: channel.id,
+        headline: `Try automatic clipping for ${channel.displayName}`,
+        message: 'For seven days, we’ll check new recordings and make up to five clips from two extra hours of footage. No automatic posting or payment.',
+        label: 'Start free preview' } };
+    }
+    if (suppressed || process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
+    const kind = await growthCandidate(prisma, ctx.workspaceId, ctx.userId, new Date());
+    if (!kind || kind === 'unwatched') return none;
+    return { success: true, data: { kind, ...growthCopy[kind] } };
+  });
+
+  app.post('/api/v1/billing/offer-event', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply);
+    if (!ctx) return;
+    const { event, placement } = (request.body ?? {}) as { event?: string; placement?: string };
+    if (!event || !['SHOWN', 'CLICKED', 'DISMISSED', 'OPEN_FAILED'].includes(event) ||
+        !placement || !['limit', 'watch', 'plans', 'hd', 'channel', 'analysis', 'trial', 'trial-ended'].includes(placement)) {
+      return reply.status(400).send({ success: false, error: 'Unknown offer event.' });
+    }
+    await trackConversion('UPGRADE_OFFER_' + event, ctx.workspaceId, { placement });
+    return { success: true };
+  });
 
   app.post('/api/v1/billing/checkout', async (request, reply) => {
     const ctx = await requireAuth(prisma, request, reply, 'ADMIN');

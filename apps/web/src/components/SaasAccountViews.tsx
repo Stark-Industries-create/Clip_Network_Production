@@ -1,6 +1,7 @@
 'use client';
 
 import { streamHoursLabel } from '@/components/home/plan-hours';
+import { InviteLimit } from '@/components/PlanLimit';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
@@ -26,7 +27,7 @@ import {
   type SupportTicketItem,
 } from '@/lib/saas-types';
 import { humanize } from '@/lib/humanize';
-import { forgetVideo, rememberedVideo,
+import { checkoutInterval, forgetVideo, rememberedVideo,
   CANCEL_REASONS, parsePlanParam, yearlyPriceUsd, type BillingInterval, type CancelReason,
 } from '@/lib/upgrade';
 import { Dialog, useConfirm } from '@/components/ui/dialog';
@@ -45,6 +46,7 @@ const INTERVAL_OPTIONS: Array<{ value: BillingInterval; label: string }> = [
 const formatCount = (n: number) => n.toLocaleString('en-US');
 
 interface BillingViewProps {
+  checkoutAvailable?: boolean | undefined;
   token: string;
   workspace: SaasWorkspace;
   plans: PlanDef[];
@@ -59,11 +61,13 @@ export function BillingView({
   token,
   workspace,
   plans,
+  checkoutAvailable,
   onWorkspaceUpdated,
   onNotify,
   onError,
   onPaid,
 }: BillingViewProps) {
+  const invite = checkoutAvailable === false && workspace.planTier === 'FREE' && !workspace.limitsRestricted;
   const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
   const [yearlyAvailable, setYearlyAvailable] = useState<PaidTierFlags>({});
   /** How the current subscription bills; null when unknown or on Free. */
@@ -178,20 +182,27 @@ export function BillingView({
   // checkout: that person has chosen already.
   const checkoutStarted = useRef(false);
   useEffect(() => {
-    if (checkoutStarted.current || !plans.length || (workspace.planTier === 'FREE' && finishedClip === undefined)) return;
+    if (invite || checkoutStarted.current || !plans.length || (workspace.planTier === 'FREE' && finishedClip === undefined)) return;
     const url = new URL(window.location.href);
     const wanted = parsePlanParam(url.searchParams.get('checkout') ?? url.searchParams.get('upgrade'));
     if (!url.searchParams.has('checkout') && !url.searchParams.has('upgrade')) return;
     checkoutStarted.current = true;
     const again = url.searchParams.has('again');
+    const interval = checkoutInterval(url.searchParams, workspace.id, Boolean(wanted && yearlyAvailable[wanted]));
+    url.searchParams.delete('interval');
+    url.searchParams.delete('workspace');
     url.searchParams.delete('again');
     url.searchParams.delete('checkout');
     url.searchParams.delete('upgrade');
     window.history.replaceState(null, '', url);
     if (!wanted || !plans.some((plan) => plan.id === wanted) || wanted === workspace.planTier || workspace.limitsRestricted) return;
+    if (!interval) {
+      onError('Check your workspace and choose an available billing period before continuing.');
+      return;
+    }
     if (subscribed) { openPlans({ plan: wanted }); return; }
     if (workspace.planTier === 'FREE' && finishedClip === false && !again) setClipFirst(true);
-    else void initiateCheckout(wanted);
+    else void initiateCheckout(wanted, interval);
     // Runs when the plans and the clip fact arrive; the ref keeps it to one checkout.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plans.length, finishedClip]);
@@ -377,7 +388,7 @@ export function BillingView({
         )}
       </Section>
 
-      <Section
+      {invite ? <Section id="plans" title="Invite a friend"><InviteLimit /></Section> : <Section
         id="plans"
         title="Plans"
         count={plans.length}
@@ -460,7 +471,7 @@ export function BillingView({
           );
         })}
       </div>
-      </Section>
+      </Section>}
 
       <Panel title="Invoice history" count={invoices.length} bodyClassName={invoices.length === 0 ? 'p-5' : 'p-0'}>
         {invoices.length === 0 ? (

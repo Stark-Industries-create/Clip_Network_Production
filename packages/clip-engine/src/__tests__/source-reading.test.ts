@@ -7,6 +7,11 @@ const words = (...at: [string, number, number][]) => at.map(([text, startSec, en
 }));
 
 describe('sourceRuns', () => {
+  it('seeks to a late chronological cut and reads only the required interval', () => {
+    expect(sourceRuns([{ startSec: 3500, endSec: 3515 }, { startSec: 3520, endSec: 3535 }]))
+      .toEqual([{ parts: [0, 1], seekSec: 3499.5, readSec: 36 }]);
+  });
+
   it('reads a clip in order through one input', () => {
     expect(sourceRuns([{ startSec: 1, endSec: 3 }, { startSec: 4, endSec: 9 }])).toEqual([{ parts: [0, 1], seekSec: 0, readSec: null }]);
   });

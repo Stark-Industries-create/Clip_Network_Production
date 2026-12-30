@@ -2,6 +2,8 @@
 
 import React from 'react';
 import Link from 'next/link';
+import { useAuth } from '@/components/providers/AuthProvider';
+import { inviteInstead } from '@/lib/upgrade';
 import { useNextPlan } from '@/components/PlanLimit';
 import { SPOKEN_LANGUAGE_CHOICES } from '@clip-network/shared';
 import { Input } from '@/components/ui/input';
@@ -24,6 +26,8 @@ export function PartField({ plan, durationSec, segment, onChange, frames, upgrad
   // The plan picked a part because the whole video does not fit; otherwise a part is the person's own choice.
   const planLimited = Boolean(plan.suggestedSegment);
   const next = useNextPlan();
+  const { checkoutAvailable, workspace } = useAuth();
+  const invite = inviteInstead(checkoutAvailable, workspace?.limitsRestricted);
   if (durationSec <= 0 || !(planLimited || (plan.verdict === 'OK' && durationSec >= 2 * MIN_PART_SEC))) return null;
   // The whole video is sent without a part, so the server clips it to its very end.
   const choose = (part: Segment) => onChange(!planLimited && part.startSec === 0 && part.endSec >= durationSec ? null : part);
@@ -33,8 +37,8 @@ export function PartField({ plan, durationSec, segment, onChange, frames, upgrad
         max={Math.min(plan.maxSegmentSec || durationSec, durationSec)} step={PART_STEP_SEC} onChange={choose} frames={frames} />
       <p className="text-xs text-muted-foreground">
         {planLimited ? <>You can clip {length(plan.maxSegmentSec)} of it {plan.secondsLeft !== undefined && plan.maxSegmentSec >= plan.secondsLeft ? 'with the time left this month' : 'at a time'}.{' '}
-          {next && <>{durationSec <= next.maxRecordingHours * 3600 ? `${next.name} clips all ${length(durationSec)} in one go.` : `${next.name} clips up to ${next.maxRecordingHours} hours in one go.`}{' '}</>}
-          <Link href={upgradeTo} className="whitespace-nowrap font-medium text-foreground underline underline-offset-2">{next ? `Get ${next.name}` : 'Open billing'}</Link></>
+          {!invite && next && <>{durationSec <= next.maxRecordingHours * 3600 ? `${next.name} clips all ${length(durationSec)} in one go.` : `${next.name} clips up to ${next.maxRecordingHours} hours in one go.`}{' '}</>}
+          <Link href={upgradeTo} className="whitespace-nowrap font-medium text-foreground underline underline-offset-2">{invite ? 'Invite a friend' : next ? `Get ${next.name}` : 'Open billing'}</Link></>
           : plan.alreadyCharged ? 'Drag the ends to clip only a part.' : 'Drag the ends to clip only a part. A shorter part uses less of your month.'}
       </p>
     </div>

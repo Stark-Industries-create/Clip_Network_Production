@@ -40,7 +40,9 @@ export function audienceWhere(audience: Audience): Prisma.WorkspaceWhereInput {
       return { planTier: audience };
     case 'PAID': return { planTier: { not: 'FREE' } };
     case 'NO_CLIP': return { clips: { none: { executionStatus: 'COMPLETED' } } };
-    case 'HIT_LIMIT': return { conversionEvents: { some: { eventName: 'LIMIT_REACHED' } } };
+    case 'HIT_LIMIT': return { planTier: 'FREE', conversionEvents: { some: {
+      eventName: 'LIMIT_REACHED', createdAt: { gte: new Date(Date.now() - 14 * DAY_MS) },
+    } } };
     default: return {};
   }
 }

@@ -1,0 +1,41 @@
+[
+  {
+    "n": 6,
+    "peak": 3,
+    "elapsed": 131.759,
+    "files": 18,
+    "earlyTrims": 3,
+    "attempts": 6,
+    "p50": 61880,
+    "p95": 69222,
+    "perHour": 164,
+    "meanFramingMs": 38081,
+    "label": "portrait-before"
+  },
+  {
+    "n": 6,
+    "peak": 3,
+    "elapsed": 87.43,
+    "files": 18,
+    "earlyTrims": 0,
+    "attempts": 6,
+    "p50": 41656,
+    "p95": 51218,
+    "perHour": 247,
+    "meanFramingMs": 9359,
+    "label": "nasa-landscape"
+  },
+  {
+    "n": 6,
+    "peak": 3,
+    "elapsed": 91.461,
+    "files": 18,
+    "earlyTrims": 3,
+    "attempts": 6,
+    "p50": 41998,
+    "p95": 48888,
+    "perHour": 236,
+    "meanFramingMs": 14408,
+    "label": "portrait-after"
+  }
+]

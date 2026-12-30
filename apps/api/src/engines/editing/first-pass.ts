@@ -109,7 +109,7 @@ export function bestPerStretch<H extends { startSec: number; endSec: number; ran
 export function withoutMadeOverlaps<H extends { startSec: number; endSec: number }>(
   highlights: readonly H[], made: readonly { startSec: number; endSec: number }[],
 ): H[] {
-  return highlights.filter((highlight) => !made.some((clip) =>
-    highlight.startSec < clip.endSec && clip.startSec < highlight.endSec
-    && !(highlight.startSec === clip.startSec && highlight.endSec === clip.endSec)));
+  return highlights.filter(({ startSec, endSec }) =>
+    made.some(clip => startSec === clip.startSec && endSec === clip.endSec)
+    || !made.some(clip => startSec < clip.endSec && clip.startSec < endSec));
 }

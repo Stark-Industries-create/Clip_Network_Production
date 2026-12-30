@@ -16,6 +16,8 @@ const DB_URL = `file:${DB_PATH.replace(/\\/g, '/')}`;
 
 const ROUTES: Array<{ method: 'GET' | 'POST'; url: string; payload?: Record<string, unknown> }> = [
   { method: 'GET', url: '/api/v1/admin/email' },
+  { method: 'GET', url: '/api/v1/admin/email/growth-preview' },
+  { method: 'GET', url: '/api/v1/admin/console/growth' },
   { method: 'GET', url: '/api/v1/admin/email/templates/winback' },
   { method: 'POST', url: '/api/v1/admin/email/templates/winback/test' },
   { method: 'POST', url: '/api/v1/admin/email/broadcast/preview', payload: { audience: {} } },
@@ -135,6 +137,18 @@ describe('Admin email API', () => {
       const customer = await app.inject({ method: route.method, url: route.url, headers: owner, ...payload });
       expect(customer.statusCode, route.url).toBe(403);
     }
+  });
+
+  it('lets an admin inspect growth without scheduling messages', async () => {
+    const before = await prisma.lifecycleEmail.count();
+    const preview = await app.inject({ method: 'GET', url: '/api/v1/admin/email/growth-preview', headers: admin });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json().data.rows.map((row: { key: string }) => row.key).sort())
+      .toEqual(['analysis', 'channel', 'hd', 'unwatched']);
+    const report = await app.inject({ method: 'GET', url: '/api/v1/admin/console/growth', headers: admin });
+    expect(report.statusCode).toBe(200);
+    expect(report.json().data).toMatchObject({ trials: { started: 0 }, campaigns: { cohorts: [], mixed: 0 } });
+    expect(await prisma.lifecycleEmail.count()).toBe(before);
   });
 
   it('reports sending status, automatic email counts, every template and referral stats', async () => {

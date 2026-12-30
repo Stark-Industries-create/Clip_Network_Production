@@ -6,7 +6,11 @@ import { requireSuperAdmin } from './auth.js';
 import { isCreemConfigured } from './integrations/creem.js';
 import { isLiveEmailConfigured } from './integrations/email.js';
 import { getS3StorageConfig } from './integrations/storage.js';
-import { queueMetrics } from './services/queue-metrics.js';
+import { queueMetrics, stageHistory } from './services/queue-metrics.js';
+import { growthBaseline } from './services/growth-counters.js';
+import { growthReport } from './services/growth-segments.js';
+import { transcriptionBudget } from './services/fast-first-video.js';
+import { campaignResults, processingCosts, trialResults } from './services/growth-results.js';
 import { onlineNow, onlineSince } from './services/presence.js';
 import { PAUSED_MESSAGE, postingPauseState, setPostingPause } from './services/posting-pause.js';
 import { releaseHeldPosts } from './engines/distribution/publish-clip.js';
@@ -535,6 +539,15 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, prisma: PrismaC
 
   // -----------------------------------------------------------------------------------------------------------
   // Analytics: daily series and breakdowns for revenue and usage.
+  app.get('/api/v1/admin/console/growth', async (request, reply) => {
+    if (!await requireSuperAdmin(prisma, request, reply)) return;
+    const [growth, history, budget, campaigns, costs, trials, baseline] = await Promise.all([
+      growthReport(prisma), stageHistory(prisma, new Date(Date.now() - DAY_MS)), transcriptionBudget(prisma),
+      campaignResults(prisma), processingCosts(prisma), trialResults(prisma), growthBaseline(prisma),
+    ]);
+    return { success: true, data: { ...growth, ...history, budget, campaigns, costs, trials, baseline } };
+  });
+
   app.get('/api/v1/admin/console/analytics', async (request, reply) => {
     const ctx = await requireSuperAdmin(prisma, request, reply);
     if (!ctx) return;

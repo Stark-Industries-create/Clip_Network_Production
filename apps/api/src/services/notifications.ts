@@ -1,4 +1,5 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
+import { isCreemConfigured } from '../integrations/creem.js';
 import { NotificationPreferencesSchema, planFor, type NotificationPreferences, type WorkspaceRole } from '@clip-network/shared';
 import { isLiveEmailConfigured, sendTransactionalEmail } from '../integrations/email.js';
 import { roleCan } from '../permissions.js';
@@ -291,6 +292,7 @@ export async function collectEvents(
     });
   }
   for (const workspace of workspaces) {
+    const checkout = isCreemConfigured();
     const period = workspace.periodResetAt.toISOString().slice(0, 10);
     // All of it used: its own alert (the 80% one may have gone out already), with the date clips come back.
     if (workspace.monthlyClipLimit > 0 && workspace.clipsUsedThisPeriod >= workspace.monthlyClipLimit) {
@@ -298,8 +300,8 @@ export async function collectEvents(
       events.push({
         workspaceId: workspace.id, kind: 'PLAN_NEARLY_USED', dedupeKey: `plan-clips-full:${period}`,
         title: 'You have used all your clips this month',
-        body: `All ${workspace.monthlyClipLimit} clips are used. New clips start again on ${next.toUTCString().slice(5, 16)}, or keep clipping today with a bigger plan.`,
-        link: '/settings/billing',
+        body: `All ${workspace.monthlyClipLimit} clips are used. New clips start again on ${next.toUTCString().slice(5, 16)}. ${checkout ? 'Keep clipping today with a bigger plan.' : 'Invite a friend and earn 20 clips when they make their first clip.'}`,
+        link: checkout ? '/settings/billing' : '/settings/invite',
       });
     }
     if (workspace.monthlyClipLimit > 0 && workspace.clipsUsedThisPeriod >= PLAN_WARNING_SHARE * workspace.monthlyClipLimit) {
@@ -307,7 +309,7 @@ export async function collectEvents(
         workspaceId: workspace.id, kind: 'PLAN_NEARLY_USED', dedupeKey: `plan-clips:${period}`,
         title: 'Your plan is nearly used up',
         body: `${workspace.clipsUsedThisPeriod} of ${workspace.monthlyClipLimit} clips used this month. New clips stop at the limit.`,
-        link: '/settings/billing',
+        link: checkout ? '/settings/billing' : '/settings/invite',
       });
     }
     const hours = planFor(workspace, now).monthlyAnalysisHours;
@@ -475,7 +477,7 @@ export async function deliverEmails(
       headline: single ? lead.title : SUMMARY[kind](rows.length),
       message: single ? lead.body
         : rows.slice(0, 5).map((row) => row.body).join(' · ') + (rows.length > 5 ? ` and ${rows.length - 5} more.` : ''),
-      actionLabel: single && lead.link ? SINGLE_ACTION[kind] : ACTION[kind].label,
+      actionLabel: single && lead.link === '/settings/invite' ? 'Invite a friend' : single && lead.link ? SINGLE_ACTION[kind] : ACTION[kind].label,
       actionUrl: `${appUrl}${single && lead.link ? lead.link : ACTION[kind].path}`,
       ...(clips.length ? { clips } : {}),
     }).catch(() => ({ delivered: false }));

@@ -49,7 +49,7 @@ const AUDIENCE_GROUPS: Array<{ group: string; options: Array<{ value: Audience; 
     group: 'By stage',
     options: [
       { value: 'NO_CLIP', label: 'No clip yet' },
-      { value: 'HIT_LIMIT', label: 'Hit the limit' },
+      { value: 'HIT_LIMIT', label: 'Free · hit a limit in 14 days' },
     ],
   },
 ];

@@ -194,11 +194,30 @@ export default function AdminAnalyticsPage() {
   return <Suspense fallback={null}><Analytics /></Suspense>;
 }
 
+const quantity = (n: number, noun: string) => `${formatNumber(n)} ${noun}${n === 1 ? '' : 's'}`;
+
+interface GrowthReport {
+  baseline?: {
+    pages: Array<{ path: string; visits: number; signups: number }>;
+    emails: Array<{ key: string; clicks: number }>;
+    medianMinutes: number | null; mature: number; monitored: number; invited: number; rewarded: number; truncated: boolean;
+  };
+  trials: { started: number; used: number; stopped: number; mature: number; converted: number };
+  campaigns: { mixed: number; cohorts: Array<{ key: string; pending: number } &
+    Record<'holdout' | 'offer', { assigned: number; converted: number }>> };
+  costs: { scans: number; cacheHits: number; clips: number; slotHours: number; hostedHours: number; perClip: number | null; incomplete: boolean };
+  budget: { capHours: number; bookedHours: number };
+  highIntent: number;
+  workspaces: number; owners: number; eligible: number; segments: Record<string, number>;
+  truncated: boolean; stages: Record<string, { n: number; p50: number; p95: number }>;
+}
+
 function Analytics() {
   const params = useSearchParams();
   const asked = params.get('view');
   const view: View = isView(asked) ? asked : 'growth';
   const [days, setDays] = useState<Range>(30);
+  const report = useAdminData<GrowthReport>(view === 'growth' || view === 'service' ? '/api/v1/admin/console/growth' : null);
   const state = useAdminData<AnalyticsData>(`/api/v1/admin/console/analytics?days=${days}`);
   const kpis = useAdminData<Kpis>(`/api/v1/admin/console/kpis?days=${days}`);
   const rangeLabel = RANGES.find((r) => r.value === days)?.label ?? `${days} days`;
@@ -215,8 +234,8 @@ function Analytics() {
           <Segmented label="Period" value={days} options={RANGES} onChange={setDays} />
           <RefreshControl
             updatedAt={state.updatedAt}
-            refreshing={state.refreshing || kpis.refreshing}
-            onRefresh={() => { void state.reload(); void kpis.reload(); }}
+            refreshing={state.refreshing || kpis.refreshing || report.refreshing}
+            onRefresh={() => { void state.reload(); void kpis.reload(); void report.reload(); }}
           />
         </>
       )}
@@ -240,8 +259,70 @@ function Analytics() {
                 {(k) => {
                   if (view === 'revenue') return <RevenueView data={data} kpis={k} period={period} />;
                   if (view === 'usage') return <UsageView kpis={k} days={days} period={period} />;
-                  if (view === 'service') return <ServiceView data={data} kpis={k} period={period} />;
-                  return <GrowthView data={data} kpis={k} period={period} />;
+                  return <>
+                    {view === 'service' ? <ServiceView data={data} kpis={k} period={period} />
+                      : <GrowthView data={data} kpis={k} period={period} />}
+                    <DataBoundary state={report} loading={<AnalyticsLoading />}>
+                      {r => view === 'growth' ? (
+                        <>
+                        {r.baseline && <Section title="Acquisition and activation" description="Last 30 UTC days. Visits count page loads. Signups use the first recorded page.">
+                          <p className="text-sm">{r.baseline.medianMinutes === null ? 'No completed clips yet' : `Median time to first clip: ${r.baseline.medianMinutes} min`}.
+                            {' '}{r.baseline.monitored} of {r.baseline.mature} eligible workspaces enabled monitoring within seven days.
+                            {' '}{r.baseline.rewarded} of {r.baseline.invited} referred workspaces earned rewards.
+                            {r.baseline.truncated && ' Workspace metrics cover the first 2,000 signups.'}</p>
+                          {r.baseline.pages.length > 0 && <DataTable label="Visits and signups by first page">
+                            <thead><tr><Th>Page</Th><Th align="right">Visits</Th><Th align="right">Signups</Th></tr></thead>
+                            <tbody>{r.baseline.pages.map(row => <tr key={row.path}><td>{row.path}</td><td className="text-right">{row.visits}</td><td className="text-right">{row.signups}</td></tr>)}</tbody>
+                          </DataTable>}
+                          <p className="text-sm text-muted-foreground">Email link visits · {r.baseline.emails.map(row => `${row.key} ${row.clicks}`).join(' · ')}</p>
+                        </Section>}
+                        <Section title="Free workspaces today" description={`${quantity(r.workspaces, 'workspace')} · ${quantity(r.owners, 'owner')} · ${quantity(r.eligible, 'verified owner')} with tips enabled. Each workspace appears once. Repeat activity covers 14 days.`}>
+                          <p className="text-sm text-muted-foreground">{quantity(r.highIntent, 'workspace')} scored 60 or more on the experimental purchase intent scale.</p>
+                          {r.trials.started > 0 && <p className="text-sm text-muted-foreground">
+                            Automatic clipping previews in the last 30 days · {r.trials.started} started · {r.trials.used} used clip allowance · {r.trials.stopped} stopped by owners.{' '}
+                            {r.trials.mature ? `${r.trials.converted} of ${r.trials.mature} workspaces with 14 days of follow-up subscribed within that period.`
+                              : 'No preview has reached 14 days of follow-up yet.'}
+                          </p>}
+                          {r.campaigns.cohorts.length > 0 && <>
+                            <p className="text-sm text-muted-foreground">Subscriptions within 14 days of each workspace’s first campaign in the last 30 days. Pending workspaces still have time to convert.</p>
+                            <DataTable label="Campaign conversions">
+                              <thead><tr><Th>Campaign</Th><Th align="right">Emailed</Th><Th align="right">Holdout</Th><Th align="right">Pending</Th></tr></thead>
+                              <tbody>{r.campaigns.cohorts.map(row => <tr key={row.key}>
+                                <Td>{({ hd: 'HD clips', analysis: 'Analysis hours', channel: 'Channel monitoring', unwatched: 'Unwatched clips' } as Record<string, string>)[row.key] ?? row.key}</Td>
+                                {([row.offer, row.holdout]).map((arm, i) => <Td key={i} align="right">{arm.assigned
+                                  ? `${arm.converted} of ${arm.assigned} (${(100 * arm.converted / arm.assigned).toFixed(1)}%)` : '—'}</Td>)}
+                                <Td align="right">{row.pending}</Td>
+                              </tr>)}</tbody>
+                            </DataTable>
+                          </>}
+                          {r.campaigns.mixed > 0 && <p className="text-sm text-muted-foreground">Excluded {quantity(r.campaigns.mixed, 'workspace')} with owners in both groups.</p>}
+                          {r.workspaces ? <BarList label="Free workspace segments" rows={Object.entries(r.segments)
+                            .map(([label, value]) => ({ key: label, label, value })).sort((a, b) => b.value - a.value)} />
+                            : <ChartEmpty icon={UserPlus} title="No Free workspaces" description="Groups appear after signup." />}
+                        </Section>
+                        </>
+                      ) : (
+                        <Section title="Worker timings" description={`Last 24 hours across workers in milliseconds. Upload includes its separate steps.${r.truncated ? ' Showing the latest 5,000 batches.' : ''}`}>
+                          <p className="text-sm text-muted-foreground">
+                            Free hosted transcription this month · {r.budget.bookedHours} of {r.budget.capHours} hours booked
+                          </p>
+                          <p className="text-sm text-muted-foreground">
+                            {quantity(r.costs.cacheHits, 'cache hit')} across {quantity(r.costs.scans, 'scan')} · {quantity(r.costs.clips, 'completed clip')} ·
+                            {' '}{r.costs.slotHours.toFixed(2)} worker hours · {r.costs.hostedHours.toFixed(2)} hosted transcription hours.
+                            {r.costs.incomplete ? ' Partial data.' : r.costs.perClip !== null
+                              ? ` Estimated compute per clip $${r.costs.perClip.toFixed(4)}.` : ' Compute estimate unavailable.'}
+                          </p>
+                          {Object.keys(r.stages).length ? <DataTable label="Worker timings">
+                            <thead><tr><Th>Stage</Th><Th align="right">Samples</Th><Th align="right">Median</Th><Th align="right">95th percentile</Th></tr></thead>
+                            <tbody>{Object.entries(r.stages).map(([name, stage]) => <tr key={name}>
+                              <Td>{name}</Td><Td align="right">{formatNumber(stage.n)}</Td>
+                              <Td align="right">{formatNumber(stage.p50)}</Td><Td align="right">{formatNumber(stage.p95)}</Td>
+                            </tr>)}</tbody>
+                          </DataTable> : <ChartEmpty icon={BarChart3} title="No stage timings yet" description="Workers report new samples every minute." />}
+                        </Section>
+                      )}
+                    </DataBoundary>
+                  </>;
                 }}
               </DataBoundary>
             )}

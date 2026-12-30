@@ -4,6 +4,13 @@
  */
 const SAMPLES = 200;
 const samples = new Map<string, number[]>();
+const pending = new Map<string, number[]>();
+
+export function drainStageSamples() {
+  const batch = Object.fromEntries(pending);
+  pending.clear();
+  return batch;
+}
 
 /** Keep one duration (ms) for a stage such as `render.transcribe` or `task.RENDER`; the last 200 per stage. */
 export function recordDuration(stage: string, ms: number) {
@@ -12,6 +19,9 @@ export function recordDuration(stage: string, ms: number) {
   list.push(ms);
   if (list.length > SAMPLES) list.splice(0, list.length - SAMPLES);
   samples.set(stage, list);
+  const fresh = pending.get(stage) ?? [];
+  if (fresh.length < 2000) fresh.push(ms);
+  pending.set(stage, fresh);
 }
 
 /** Keep every step of one run (`ANALYSIS_STEPS` or `RENDER_STEPS`) under `prefix.step`. */
@@ -26,9 +36,9 @@ export function percentile(sorted: readonly number[], p: number) {
 }
 
 /** Count, p50 and p95 (ms) per stage this process has seen. */
-export function stageSummary() {
+export function stageSummary(source = samples) {
   const out: Record<string, { n: number; p50: number | null; p95: number | null }> = {};
-  for (const [stage, list] of [...samples.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [stage, list] of [...source.entries()].sort(([a], [b]) => a.localeCompare(b))) {
     const sorted = [...list].sort((a, b) => a - b);
     out[stage] = { n: sorted.length, p50: percentile(sorted, 50), p95: percentile(sorted, 95) };
   }
@@ -38,4 +48,5 @@ export function stageSummary() {
 /** For tests. */
 export function resetStageSamples() {
   samples.clear();
+  pending.clear();
 }

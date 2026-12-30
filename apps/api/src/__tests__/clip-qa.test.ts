@@ -162,6 +162,11 @@ describe('Clip QA on a real file', () => {
       const wrongWords = await runClipQa(file, { durationSec: 4, referenceText: 'one two three four', captionText: 'she said it', ffmpegPath: 'ffmpeg' });
       expect(wrongWords.issues.map((issue) => issue.code)).toContain('CAPTION_MISMATCH');
 
+      // The combined QA and playback pass must reject a missing stream.
+      const muted = join(directory, 'no-audio.mp4');
+      execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-an', '-c:v', 'copy', muted]);
+      await expect(runClipQa(muted, { durationSec: 4 })).rejects.toThrow(/no-audio\.mp4/);
+
       await expect(runClipQa(join(directory, 'missing.mp4'), { durationSec: 4 })).rejects.toThrow(/missing\.mp4/);
       await expect(runClipQa(join(directory, 'missing.mp4'), { durationSec: 4 })).rejects.not.toThrow(directory);
     } finally {

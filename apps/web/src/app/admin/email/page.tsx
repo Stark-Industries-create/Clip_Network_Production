@@ -92,6 +92,7 @@ function AdminEmail() {
             <div ref={templatesRef} className="scroll-mt-6">
               <TemplatesSection templates={d.templates} selected={templateId} onSelect={setTemplateId} canSend={d.sending.apiKey} />
             </div>
+            <GrowthPreview />
             <MarketingSection marketing={d.marketing} />
           </>
         )}
@@ -102,6 +103,29 @@ function AdminEmail() {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Sending status
+
+function GrowthPreview() {
+  const [open, setOpen] = useState(false);
+  const state = useAdminData<{ configured: boolean; rows: {
+    key: string; headline: string; message: string; label: string; offer: number; holdout: number; enabled: boolean;
+  }[] }>(open ? '/api/v1/admin/email/growth-preview' : null);
+  return <Section title="Free workspace campaigns" description="Preview eligible owners and the comparison group. This check sends no email.">
+    <Button variant="outline" size="sm" pending={state.refreshing} onClick={() => open ? void state.reload() : setOpen(true)}>
+      {open ? 'Refresh audience' : 'Preview audience'}
+    </Button>
+    {open && <DataBoundary state={state} loading={<LoadingPanel />}>{data => <>
+      {!data.configured && <Alert variant="warning">Live email or unsubscribe links are unavailable. Counts show potential recipients.</Alert>}
+      <DataTable label="Free workspace campaigns">
+        <thead><tr><Th>Message</Th><Th>Enabled</Th><Th align="right">Offer</Th><Th align="right">Holdout</Th></tr></thead>
+        <tbody>{data.rows.map(row => <tr key={row.key}>
+          <Td><details><summary className="cursor-pointer">{row.headline}</summary>
+            <p className="max-w-prose whitespace-normal py-2">{row.message}</p>{row.label}</details></Td>
+          <Td>{row.enabled ? 'Yes' : 'No'}</Td><Td align="right">{row.offer}</Td><Td align="right">{row.holdout}</Td>
+        </tr>)}</tbody>
+      </DataTable>
+    </>}</DataBoundary>}
+  </Section>;
+}
 
 function SendingSection({ data }: { data: EmailData }) {
   const { apiKey, from } = data.sending;
@@ -348,7 +372,7 @@ function BroadcastSection({ data, onSent }: { data: EmailData; onSent: () => voi
                       <Checkbox checked={audience.noClip} onChange={(e) => set({ noClip: e.target.checked })} /> No clip made yet
                     </label>
                     <label className="flex min-h-10 cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox checked={audience.hitLimit} onChange={(e) => set({ hitLimit: e.target.checked })} /> Ever hit a Free limit
+                      <Checkbox checked={audience.hitLimit} onChange={(e) => set({ hitLimit: e.target.checked })} /> Free owners who hit a limit in the last 14 days
                     </label>
                   </div>
                 )}

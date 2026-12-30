@@ -6,7 +6,8 @@ import { Check } from 'lucide-react';
 import { SAAS_PLANS } from '@clip-network/shared/client';
 import { Segmented } from '@/components/admin/console/kit';
 import { streamHoursLabel } from '@/components/home/plan-hours';
-import { useNextPlan } from '@/components/PlanLimit';
+import { inviteInstead, resetDay } from '@/lib/upgrade';
+import { InviteLimit, useNextPlan } from '@/components/PlanLimit';
 import { useAuth } from '@/components/providers/AuthProvider';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
@@ -29,8 +30,10 @@ interface Subscription { yearlyAvailable?: Partial<Record<PaidPlan, boolean>>; c
  * A plan's button goes straight to its checkout. Closing it leaves the page as it was.
  */
 export function PlanPicker() {
-  const { token, workspace, notify, refreshSession } = useAuth();
+  const { token, workspace, checkoutAvailable, notify, refreshSession } = useAuth();
   const next = useNextPlan();
+  const invite = inviteInstead(checkoutAvailable, workspace?.limitsRestricted);
+  const [counts, setCounts] = useState<{ made: number; posted: number } | null>(null);
   const [request, setRequest] = useState<PickerRequest | null>(null);
   /** What the plan refused when there is no bigger plan to offer, or a payment is overdue. */
   const [refused, setRefused] = useState<string | null>(null);
@@ -72,15 +75,31 @@ export function PlanPicker() {
   useEffect(() => {
     if (!open || !token) return;
     let live = true;
+    setCounts(null);
+    if (invite) return;
+    void apiRequest<{ made: number; posted: number }>('/api/v1/workspace/highlights', { token }).then(res => {
+      if (live && res.ok && res.json.data) setCounts(res.json.data);
+    }).catch(() => {});
     void apiRequest<Subscription>('/api/v1/billing/subscription', { token }).then((res) => {
       if (!live || !res.ok || !res.json.data) return;
       setSubscription(res.json.data);
       if (res.json.data.currentInterval) setInterval(res.json.data.currentInterval);
     }).catch(() => { /* monthly prices still show */ });
     return () => { live = false; };
-  }, [open, token]);
+  }, [open, token, invite, workspace?.id]);
 
-  const close = () => { if (!starting) setRequest(null); };
+  const seen = useRef<PickerRequest | null>(null);
+  function track(event: 'SHOWN' | 'CLICKED' | 'DISMISSED' | 'OPEN_FAILED') {
+    if (invite || !token || !request) return;
+    const placement = request.reason ? 'limit' : request.title ? 'watch' : 'plans';
+    void apiRequest('/api/v1/billing/offer-event', { method: 'POST', token, body: { event, placement } }).catch(() => {});
+  }
+  useEffect(() => {
+    if (!open || !request || seen.current === request) return;
+    seen.current = request;
+    track('SHOWN');
+  }, [open, request]);
+  const close = () => { if (!starting) { track('DISMISSED'); setRequest(null); } };
   const subscribed = Boolean(workspace?.billingSubscriptionId) && workspace?.subscriptionStatus !== 'CANCELLED';
   const current = PAID.indexOf(workspace?.planTier as PaidPlan);
   const shown = PAID.slice(Math.max(0, current));
@@ -88,17 +107,22 @@ export function PlanPicker() {
   const yearly = subscription?.yearlyAvailable ?? {};
 
   async function choose(plan: PaidPlan) {
+    track('CLICKED');
     setStarting(plan);
     setError(null);
     const result = await startCheckout(token, plan, interval === 'year' && yearly[plan] ? 'year' : 'month');
     if (result.kind === 'leaving') return;
     setStarting(null);
-    if (result.kind !== 'changing') { setError(result.message); return; }
+    if (result.kind !== 'changing') { track('OPEN_FAILED'); setError(result.message); return; }
     setRequest(null);
     notify(result.message, 'success');
     // The plan follows once the payment provider confirms the change, usually within seconds.
     for (const delay of [0, 3000, 8000]) window.setTimeout(() => void refreshSession(), delay);
   }
+
+  if (invite && open) return <Dialog open onClose={close} title="Invite a friend" description={request?.reason}>
+    <InviteLimit />
+  </Dialog>;
 
   return (
     <>
@@ -118,6 +142,10 @@ export function PlanPicker() {
         )}
       >
         <div className="space-y-4">
+          {counts && next && workspace && <p className="text-sm text-muted-foreground">
+            This month you made {counts.made} clips and posted {counts.posted}. Monthly limits reset {resetDay()}.
+            {' '}{next.name} adds {next.monthlyAnalysisHours - SAAS_PLANS[workspace.planTier].monthlyAnalysisHours} recording hours per month.
+          </p>}
           {Object.values(yearly).some(Boolean) && <Segmented label="Billing interval" value={interval} options={INTERVALS} onChange={setInterval} />}
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <ul className={cn('grid gap-3', shown.length === 3 ? 'md:grid-cols-3' : 'md:grid-cols-2')}>

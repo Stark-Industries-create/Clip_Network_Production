@@ -20,6 +20,12 @@ const configured = {
 };
 
 describe('Production startup configuration', () => {
+  it('rejects malformed or reused yearly product IDs', () => {
+    for (const id of ['wrong', 'prod_starter']) {
+      expect(() => assertProductionConfig('api', { ...configured, CREEM_PRODUCT_PRO_YEARLY: id })).toThrow(/CREEM_PRODUCT_PRO_YEARLY/);
+    }
+    expect(() => assertProductionConfig('api', { ...configured, CREEM_PRODUCT_PRO_YEARLY: 'prod_pro_annual' })).not.toThrow();
+  });
   it('accepts valid production configuration and keeps local sandbox startup available', () => {
     expect(() => assertProductionConfig('api', configured)).not.toThrow();
     expect(() => assertProductionConfig('worker', configured)).not.toThrow();

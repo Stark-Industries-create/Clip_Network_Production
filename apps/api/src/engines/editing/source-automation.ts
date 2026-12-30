@@ -1,4 +1,5 @@
 import { autoApproveClips, logSafeError } from '../distribution/pipeline.js';
+import { activeTrial, reserveTrial, trialSeconds } from '../../services/automation-trial.js';
 import { ORIGINAL_REMOVED_MESSAGE } from './media-errors.js';
 import { seriesAutopilotEnabled } from '../discovery/series-planner.js';
 import { planRecordingSeries } from './clip-series.js';
@@ -878,13 +879,20 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
       .catch(() => undefined);
   }, ANALYSIS_HEARTBEAT_MS);
   const release = (data: Record<string, unknown>) => prisma.channelVideo.updateMany({
-    where: current, data: { analysisStartedAt: null, automationFailures: priorFailures, ...data },
+    where: current, data: { analysisStartedAt: null, automationFailures: priorFailures,
+      ...(source.trialRecording && data.detectionStatus === 'SKIPPED' ? { trialRecording: false } : {}), ...data },
   });
   const prefix = buildSourceBundlePrefix(workspaceId, source.creatorId, source.id);
   runningAnalyses.set(source.id, () => release({ nextAutomationAttemptAt: requeueAt ?? new Date(), analysisProgress: 0 }));
 
   try {
     // The language picked for this run, when one was, stands in for the creator's everywhere below.
+    const trial = source.trialRecording ? await activeTrial(prisma, workspaceId) : null;
+    if (source.trialRecording && (!trial || trial.creatorId !== source.creatorId)) {
+      await release({ detectionStatus: 'SKIPPED', planHold: null, trialRecording: false,
+        automationError: 'Automatic clipping preview ended. Select this recording to check it on your current plan.' });
+      return true;
+    }
     const creator = { ...source.creator, spokenLanguage: recordingLanguage(source.spokenLanguage, source.creator.spokenLanguage) };
     const { requiredTopics, bannedKeywords, evaluate } = creatorCompliance(creator);
     const score = (text: string) => {
@@ -915,12 +923,14 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
     const finish = (data: Prisma.ChannelVideoUpdateManyMutationInput & { clipJobId?: string | null }) => {
       // Without a part ("ask for more" reads what was checked), one that was started and held back still has to be finished.
       const after = runPart ? { ...parts, done: [...parts.done, runPart] } : ownTranscript ? { ...parts, done: parts.paid } : parts;
-      if (!runPart && !source.partsJson) return data;
+      // Keep the preview marker for queued parts only. A future manual run uses its own plan.
+      const completed = trial ? { ...data, trialRecording: false } : data;
+      if (!runPart && !source.partsJson) return completed;
       const partsJson = JSON.stringify(after);
       return nextPart(plannedParts, after)
         ? { ...data, partsJson, clipJobId: null, detectionStatus: 'DETECTED', nextAutomationAttemptAt: requeueAt, analysisStartedAt: null,
           analysisProgress: null, planHold: null, automationError: null, automationFailures: 0 }
-        : { ...data, partsJson };
+        : { ...completed, partsJson };
     };
     // "More clips" and "ask for more" pick from what was already checked, in every part of it.
     if (!manifest && source.planHold === MORE_REQUESTED_HOLD && parts.done.length) {
@@ -941,10 +951,10 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
     if (!manifest && analyzer && (uploaded || isCreatorPlatformUrl(creator.platform, source.videoUrl))) {
       const workspace = await ensureCurrentBillingPeriod(prisma, workspaceId);
       const plan = planFor(workspace);
-      const remainingSec = plan.monthlyAnalysisHours * 3600 - (workspace?.analysisSecondsUsed ?? 0);
+      const remainingSec = trial ? trialSeconds - trial.secondsUsed : plan.monthlyAnalysisHours * 3600 - (workspace?.analysisSecondsUsed ?? 0);
       // Held recordings resume by themselves once an upgrade or the monthly reset makes room (pipeline.ts). Moments-first
       // analysis makes no clips, so it still finds moments; only clipping one needs a clip left.
-      if (workspace && workspace.clipMode === 'AUTOPILOT' && workspace.clipsUsedThisPeriod >= workspace.monthlyClipLimit) {
+      if (!trial && workspace && workspace.clipMode === 'AUTOPILOT' && workspace.clipsUsedThisPeriod >= workspace.monthlyClipLimit) {
         await release({ detectionStatus: 'SKIPPED', planHold: 'CLIP_QUOTA',
           automationError: `This month's ${workspace.monthlyClipLimit} clips are used up. Upgrade the plan to clip it now; it continues automatically.` });
         return true;
@@ -993,6 +1003,11 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
         const rest = plannedParts.filter((p) => !isIn(p, parts.done)).reduce((sum, p) => sum + p.endSec - p.startSec, 0);
         return `This month's ${plan.monthlyAnalysisHours} hours of video are used up. ${Math.round(rest / 360) / 10} hours of this recording are left to check. Upgrade to continue.`;
       };
+      if (trial && !paidBefore && (remainingSec <= 0 || partSec > remainingSec)) {
+        await release({ detectionStatus: 'SKIPPED', trialRecording: false, planHold: null,
+          automationError: 'This recording exceeds the remaining preview time. Choose a shorter part to check manually.' });
+        return true;
+      }
       if (!paidBefore && !inOneGo && partSec > remainingSec) {
         await release({ detectionStatus: 'SKIPPED', planHold: 'ANALYSIS_HOURS', automationError: leftToCheck() });
         return true;
@@ -1133,6 +1148,10 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
         const liveChargedSec = (await tx.channelVideo.findUnique({ where: { id: source.id }, select: { liveChargedSec: true } }))?.liveChargedSec ?? 0;
         chargeSec = finalPassChargeSec(fullChargeSec, liveChargedSec);
         if (alreadyCharged || chargeSec <= 0) return 'CHARGED' as const;
+        if (trial) {
+          if (!await reserveTrial(tx, workspaceId, creator.id, { seconds: chargeSec })) throw new AnalysisHoursExhausted();
+          return 'CHARGED' as const;
+        }
         const charged = await tx.workspace.updateMany({
           where: { id: workspaceId, analysisSecondsUsed: { lte: limitSec - chargeSec } },
           data: { analysisSecondsUsed: { increment: chargeSec } },
@@ -1151,6 +1170,11 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
       // Another worker took the recording over (this lease expired); it owns every further write.
       if (charge === 'LEASE_LOST') return true;
       if (charge === 'NO_HOURS') {
+        if (trial) {
+          await release({ detectionStatus: 'SKIPPED', trialRecording: false, planHold: null,
+            automationError: 'No preview time available. Select the recording to check it manually.' });
+          return true;
+        }
         const hours = (chargeSec / 3600).toFixed(1);
         await release({ detectionStatus: 'SKIPPED', ...(part ? {} : { durationSec: chargeSec }), planHold: 'ANALYSIS_HOURS',
           automationError: !inOneGo ? leftToCheck() : `This ${hours}-hour recording exceeds the analysis hours left this month. Upgrade to clip it.` });
@@ -1208,7 +1232,7 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
     // (clipMoment), and only those use the monthly clip quota. Autopilot renders every moment.
     // A replay pasted or a file uploaded by hand asked for clips of that one video: it is clipped whole, as before.
     const clipMode = (await ensureCurrentBillingPeriod(prisma, workspaceId))?.clipMode;
-    const momentsFirst = clipMode !== 'AUTOPILOT' && !['UPLOAD', 'PASTED_REPLAY'].includes(source.detectionSource);
+    const momentsFirst = !trial && clipMode !== 'AUTOPILOT' && !['UPLOAD', 'PASTED_REPLAY'].includes(source.detectionSource);
     if (!highlights.length && earlierClips.length && momentsFirst && !partial) {
       // Every moment left is one somebody already clipped: nothing new to pick.
       await release(finish({ detectionStatus: 'MOMENTS_READY', nextAutomationAttemptAt: null, durationSec: manifest.durationSec,
@@ -1330,7 +1354,8 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
             moreMoments = 1 + stableIds.slice(index + 1).filter((id) => !madeIds.has(id)).length;
             break;
           }
-          if (!await reserveClipQuota(tx, workspaceId, clipCeiling)) {
+          if (trial ? !await reserveTrial(tx, workspaceId, creator.id, { clip: true }) :
+              !await reserveClipQuota(tx, workspaceId, clipCeiling)) {
             heldMoments = 1 + stableIds.slice(index + 1).filter((id) => !madeIds.has(id)).length;
             break;
           }
@@ -1338,11 +1363,11 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
           madeThisRun += 1;
           await tx.clipJob.create({
             data: {
-              ...clipData, id: clipId, workspaceId, creatorId: creator.id, quotaChargedAt: new Date(),
+              ...clipData, id: clipId, workspaceId, creatorId: creator.id, quotaChargedAt: trial ? null : new Date(),
               // The render queue takes the oldest first; a millisecond apart keeps the strongest at the front.
               createdAt: new Date(createdBase + index), sourceVideoId: source.id,
               executionStatus: 'QUEUED', compliancePassed: true,
-              publishPosts: { create: posts },
+              publishPosts: { create: trial ? [] : posts },
             },
           });
           await tx.highlight.create({ data: { ...highlightRow(index), clipId } });
@@ -1354,7 +1379,11 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
         firstClipId ??= moreMoments ? earlierClips[0]?.id ?? null : null;
         await tx.channelVideo.update({
           where: { id: source.id },
-          data: !heldMoments && moreMoments && firstClipId
+          data: trial && (heldMoments || moreMoments || !firstClipId)
+            ? { clipJobId: firstClipId, detectionStatus: firstClipId ? 'PROCESSING' : 'SKIPPED', trialRecording: false,
+                planHold: null, analysisStartedAt: null, automationFailures: 0,
+                automationError: firstClipId ? null : 'No further automatic clips are available in this preview.' }
+            : !heldMoments && moreMoments && firstClipId
             // Free's cap: the clips made render as usual; the other moments are kept for "Make more clips".
             ? { ...finish({}), clipJobId: firstClipId, detectionStatus: 'PROCESSING', planHold: MORE_MOMENTS_HOLD, automationFailures: 0, analysisStartedAt: null,
                 automationError: `${moreMoments} more ${moreMoments === 1 ? 'moment' : 'moments'} found in this recording.` }

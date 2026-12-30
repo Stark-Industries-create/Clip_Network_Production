@@ -1,0 +1,520 @@
+{
+  "summary": {
+    "n": 56,
+    "peak": 3,
+    "elapsed": 1064.969,
+    "files": 112,
+    "earlyTrims": 0,
+    "attempts": 56,
+    "p50": 55267,
+    "p95": 79279,
+    "perHour": 189
+  },
+  "decodedFiles": 112,
+  "results": [
+    {
+      "preset": "builtin:high-energy",
+      "resolved": "builtin:high-energy",
+      "cues": 6,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 63726
+    },
+    {
+      "preset": "builtin:bold-creator",
+      "resolved": "builtin:bold-creator",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 64389
+    },
+    {
+      "preset": "builtin:clean-minimal",
+      "resolved": "builtin:clean-minimal",
+      "cues": 6,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 73398
+    },
+    {
+      "preset": "builtin:podcast-premium",
+      "resolved": "builtin:podcast-premium",
+      "cues": 6,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 76781
+    },
+    {
+      "preset": "builtin:documentary",
+      "resolved": "builtin:documentary",
+      "cues": 6,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 95982
+    },
+    {
+      "preset": "builtin:news-explainer",
+      "resolved": "builtin:news-explainer",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 71033
+    },
+    {
+      "preset": "builtin:comedy",
+      "resolved": "builtin:comedy",
+      "cues": 7,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 55267
+    },
+    {
+      "preset": "builtin:educational",
+      "resolved": "builtin:educational",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 56717
+    },
+    {
+      "preset": "builtin:cinematic",
+      "resolved": "builtin:cinematic",
+      "cues": 7,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 72078
+    },
+    {
+      "preset": "builtin:gaming",
+      "resolved": "builtin:gaming",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 48755
+    },
+    {
+      "preset": "builtin:viral-pace",
+      "resolved": "builtin:viral-pace",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 47926
+    },
+    {
+      "preset": "builtin:story-headline",
+      "resolved": "builtin:story-headline",
+      "cues": 7,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 56273
+    },
+    {
+      "preset": "builtin:serif-accent",
+      "resolved": "builtin:serif-accent",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 43520
+    },
+    {
+      "preset": "builtin:glow-keywords",
+      "resolved": "builtin:glow-keywords",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 60315
+    },
+    {
+      "preset": "builtin:stacked-statement",
+      "resolved": "builtin:stacked-statement",
+      "cues": 9,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 39213
+    },
+    {
+      "preset": "builtin:grey-reveal",
+      "resolved": "builtin:grey-reveal",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 59829
+    },
+    {
+      "preset": "builtin:studio-talk",
+      "resolved": "builtin:studio-talk",
+      "cues": 11,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 47963
+    },
+    {
+      "preset": "builtin:one-word",
+      "resolved": "builtin:one-word",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 47878
+    },
+    {
+      "preset": "builtin:condensed-caps",
+      "resolved": "builtin:condensed-caps",
+      "cues": 9,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 34928
+    },
+    {
+      "preset": "builtin:handwritten",
+      "resolved": "builtin:handwritten",
+      "cues": 14,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 44706
+    },
+    {
+      "preset": "builtin:editorial-italic",
+      "resolved": "builtin:editorial-italic",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 50460
+    },
+    {
+      "preset": "builtin:sports-hype",
+      "resolved": "builtin:sports-hype",
+      "cues": 35,
+      "quality": null,
+      "duration": 13.86,
+      "attempts": 1,
+      "ms": 46225
+    },
+    {
+      "preset": "builtin:motivation",
+      "resolved": "builtin:motivation",
+      "cues": 34,
+      "quality": null,
+      "duration": 13.71,
+      "attempts": 1,
+      "ms": 61469
+    },
+    {
+      "preset": "builtin:money-talk",
+      "resolved": "builtin:money-talk",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 37114
+    },
+    {
+      "preset": "builtin:true-crime",
+      "resolved": "builtin:true-crime",
+      "cues": 34,
+      "quality": null,
+      "duration": 13.71,
+      "attempts": 1,
+      "ms": 58127
+    },
+    {
+      "preset": "builtin:tech-review",
+      "resolved": "builtin:tech-review",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 41954
+    },
+    {
+      "preset": "builtin:food-vlog",
+      "resolved": "builtin:food-vlog",
+      "cues": 11,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 48259
+    },
+    {
+      "preset": "builtin:street-interview",
+      "resolved": "builtin:street-interview",
+      "cues": 11,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 34794
+    },
+    {
+      "preset": "builtin:reaction-stream",
+      "resolved": "builtin:reaction-stream",
+      "cues": 35,
+      "quality": null,
+      "duration": 13.76,
+      "attempts": 1,
+      "ms": 47007
+    },
+    {
+      "preset": "builtin:calm-teacher",
+      "resolved": "builtin:calm-teacher",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 50877
+    },
+    {
+      "preset": "builtin:hot-take",
+      "resolved": "builtin:hot-take",
+      "cues": 12,
+      "quality": null,
+      "duration": 13.86,
+      "attempts": 1,
+      "ms": 102889
+    },
+    {
+      "preset": "builtin:fitness-coach",
+      "resolved": "builtin:fitness-coach",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 75457
+    },
+    {
+      "preset": "builtin:marker-notes",
+      "resolved": "builtin:marker-notes",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 35227
+    },
+    {
+      "preset": "builtin:neon-room",
+      "resolved": "builtin:neon-room",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 60767
+    },
+    {
+      "preset": "builtin:colour-pop",
+      "resolved": "builtin:colour-pop",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 53823
+    },
+    {
+      "preset": "builtin:cut-out-poster",
+      "resolved": "builtin:cut-out-poster",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 46937
+    },
+    {
+      "preset": "builtin:match",
+      "resolved": "builtin:studio-talk",
+      "cues": 11,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 65124
+    },
+    {
+      "preset": "builtin:interview-cut",
+      "resolved": "builtin:interview-cut",
+      "cues": 8,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 55497
+    },
+    {
+      "preset": "builtin:number-focus",
+      "resolved": "builtin:number-focus",
+      "cues": 9,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 75728
+    },
+    {
+      "preset": "builtin:step-guide",
+      "resolved": "builtin:step-guide",
+      "cues": 9,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 60905
+    },
+    {
+      "preset": "builtin:studio-signal",
+      "resolved": "builtin:studio-signal",
+      "cues": 9,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 72433
+    },
+    {
+      "preset": "builtin:studio-context",
+      "resolved": "builtin:studio-context",
+      "cues": 9,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 71217
+    },
+    {
+      "preset": "builtin:studio-red",
+      "resolved": "builtin:studio-red",
+      "cues": 11,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 66336
+    },
+    {
+      "preset": "builtin:studio-ink",
+      "resolved": "builtin:studio-ink",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 61234
+    },
+    {
+      "preset": "builtin:studio-pulse",
+      "resolved": "builtin:studio-pulse",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 49841
+    },
+    {
+      "preset": "builtin:studio-air",
+      "resolved": "builtin:studio-air",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 56098
+    },
+    {
+      "preset": "builtin:card-cuts",
+      "resolved": "builtin:card-cuts",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 48961
+    },
+    {
+      "preset": "builtin:lights-down",
+      "resolved": "builtin:lights-down",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 79279
+    },
+    {
+      "preset": "builtin:night-frame",
+      "resolved": "builtin:night-frame",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 53353
+    },
+    {
+      "preset": "builtin:paper-frame",
+      "resolved": "builtin:paper-frame",
+      "cues": 9,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 72090
+    },
+    {
+      "preset": "builtin:colour-block",
+      "resolved": "builtin:colour-block",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 39186
+    },
+    {
+      "preset": "builtin:soft-pill",
+      "resolved": "builtin:soft-pill",
+      "cues": 25,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 45460
+    },
+    {
+      "preset": "builtin:note-and-shout",
+      "resolved": "builtin:note-and-shout",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 46267
+    },
+    {
+      "preset": "builtin:film-subtitles",
+      "resolved": "builtin:film-subtitles",
+      "cues": 6,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 59245
+    },
+    {
+      "preset": "builtin:pastel-pop",
+      "resolved": "builtin:pastel-pop",
+      "cues": 25,
+      "quality": null,
+      "duration": 10.23,
+      "attempts": 1,
+      "ms": 33124
+    },
+    {
+      "preset": "plain",
+      "resolved": "plain",
+      "cues": 7,
+      "quality": null,
+      "duration": 16,
+      "attempts": 1,
+      "ms": 29414
+    }
+  ]
+}

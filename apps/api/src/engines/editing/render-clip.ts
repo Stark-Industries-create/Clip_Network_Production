@@ -38,7 +38,8 @@ import { emitEngineEvent } from '../events.js';
 import { planOf, refundClipQuota } from '../../billing-period.js';
 import { standardFileArgs, standardKeyOf } from '../../services/hd-clips.js';
 import { WATERMARK_PNG } from '../../services/watermark.js';
-import { buildTenantClipObjectKey, createPresignedS3Url, listObjectKeys, type S3StorageConfig } from '../../integrations/storage.js';
+import { buildTenantClipObjectKey, createPresignedS3Url, deleteObject, listObjectKeys, type S3StorageConfig } from '../../integrations/storage.js';
+import { outputBatch } from './output-batch.js';
 import { timeCaptionWords } from './caption-alignment.js';
 import { transcribeSpeech } from './speech-timing.js';
 import { CAPTION_SAMPLE_SEC, deadEdges, measureCaptionBoxes, runClipQa } from './clip-qa.js';
@@ -50,6 +51,15 @@ export function clipQaEnabled(env: NodeJS.ProcessEnv = process.env) {
 
 /** Logged on a clip whose dead edges QA trimmed, so it is trimmed at most once. */
 export const AUTO_TRIM_LOG = 'Trimmed dead air or black frames at the edges after the quality check';
+
+/** Match the QA silence threshold and preserve 150 ms before the first audio packet.
+ * Unknown timestamps and non-zero video origins stay on the normal playback QA path. */
+export function delayedAudioLead(videoStart: number, audioStart: number, cutStart: number, duration: number) {
+  if (![videoStart, audioStart, cutStart, duration].every(Number.isFinite) ||
+      videoStart !== 0 || cutStart < 0 || audioStart - cutStart < 1) return 0;
+  const lead = Math.round((audioStart - cutStart - 0.15) * 100) / 100;
+  return duration - lead >= 5 ? lead : 0;
+}
 
 /** QA found black frames or silence at the clip's edges: render again with these seconds cut from each end. */
 export class DeadEdgesError extends Error {
@@ -522,6 +532,9 @@ function cleanShot(raw: FramingShot): FramingShot {
 /** Cache version of speaker framing results: v5 also says whether the picture is people or a streamer's webcam over
  * something else, so older results are worked out again once. */
 export const FRAMING_CACHE_VERSION = 'v5';
+export function framingCacheVersion() {
+  return process.env['PIPELINE_FAST_PORTRAIT_FRAMING'] === 'true' ? 'v5-portrait1280' : FRAMING_CACHE_VERSION;
+}
 
 /** Whether a look follows one speaker at a time (`--solo`), which has its own cached framing (`solo-`). */
 export function soloFraming(look: EditingStyleSpec | null | undefined) {
@@ -907,7 +920,8 @@ async function streamEnds(path: string) {
     const stream = streams.find((entry) => entry.codec_type === type);
     return stream ? (Number(stream.start_time) || 0) + Number(stream.duration) : null;
   };
-  return { pictureSec: endOf('video'), soundSec: endOf('audio') };
+  const startOf = (type: string) => Number(streams.find(entry => entry.codec_type === type)?.start_time);
+  return { pictureSec: endOf('video'), soundSec: endOf('audio'), videoStart: startOf('video'), audioStart: startOf('audio') };
 }
 
 /**
@@ -1310,6 +1324,7 @@ export function soundEvents(cards: readonly StatCard[], stickers: readonly { atS
 }
 
 interface ProducedMedia {
+  sourceTrim?: Pick<ClipJob, 'startSec' | 'sfxCuesJson' | 'speakerTurnsJson'>;
   /** The editing style this render used (null spec: plain caption preset), to keep with the clip. */
   style: { id: string | null; spec: EditingStyleSpec | null };
   objectKey: string;
@@ -1429,6 +1444,26 @@ export async function produceClipMedia(
   const language = clipLanguage(recordingLanguage(recording?.spokenLanguage, creator?.spokenLanguage), recording?.analysisCostJson);
   const style = await styleForClip(prisma, clip, creator?.editingStyleId);
   const look = style.spec;
+  const originalStart = clip.startSec;
+  let sourceTrim: ProducedMedia['sourceTrim'];
+  // Only the original automatic render may move the source cut. A version, a manual edit,
+  // or an added soundtrack can intentionally have picture before the original audio.
+  if (overrides.styleShape && clipQaEnabled() && clip.automationSourceKey && !clip.sourceSectionUrl &&
+      clip.currentVersion === 1 && !clip.outputMp4Path && !clip.completedAt && !look?.motion.removePauses &&
+      !look?.audio.musicTrackId && !look?.audio.pulseScore && !JSON.parse(clip.executionLogsJson).includes(AUTO_TRIM_LOG)) {
+    const bounds = await streamEnds(source).catch(() => null);
+    const lead = bounds ? delayedAudioLead(bounds.videoStart, bounds.audioStart, clip.startSec - offset, clip.durationSec) : 0;
+    if (lead) {
+      const durationSec = clip.durationSec - lead;
+      sourceTrim = {
+        startSec: clip.startSec + lead,
+        sfxCuesJson: shiftClipTimings(clip.sfxCuesJson, lead, durationSec),
+        speakerTurnsJson: shiftClipTimings(clip.speakerTurnsJson, lead, durationSec),
+      };
+      clip = { ...clip, ...sourceTrim, durationSec };
+      notes.push(`Skipped ${lead} s before the audio track started`);
+    }
+  }
   const signal = soloFraming(look);
   const keywords = creator ? JSON.parse(creator.requiredTopicsJson) as string[] : [];
   // A person's crop box replaces automatic framing: the boxed area fills the vertical frame.
@@ -1460,7 +1495,7 @@ export async function produceClipMedia(
     const script = fileURLToPath(new URL('../../../scripts/speaker-framing.py', import.meta.url));
     try {
       // The same cut of the same recording with the same voices always frames the same way.
-      const framingKey = clip.sourceSectionUrl ? `${sectionCacheFolder(clip.sourceSectionUrl)}framing/${signal ? 'solo-' : ''}${FRAMING_CACHE_VERSION}-${Math.round(clip.startSec * 1000)}-${
+      const framingKey = clip.sourceSectionUrl ? `${sectionCacheFolder(clip.sourceSectionUrl)}framing/${signal ? 'solo-' : ''}${framingCacheVersion()}-${Math.round(clip.startSec * 1000)}-${
         Math.round(clip.endSec * 1000)}-${createHash('sha256').update(clip.speakerTurnsJson).digest('hex').slice(0, 16)}.json` : null;
       const model = process.env.FACECAM_YUNET_MODEL;
       const { value: { stdout }, cached } = await cachedResult(storage, framingKey, async () => {
@@ -1954,8 +1989,20 @@ export async function produceClipMedia(
     }
     step('depth');
   }
+  let dual = !overrides.still && process.env['PIPELINE_DUAL_ENCODING'] === 'true' &&
+    (await planOf(prisma, clip.workspaceId)).hdClips !== null;
   try {
-    await renderVerticalShortWithSfx(render);
+    if (dual) {
+      await writeFile(join(directory, 'watermark.png'), WATERMARK_PNG);
+      try {
+        await renderVerticalShortWithSfx({ ...render, pairedStandard: true });
+        await stat(join(directory, 'standard.mp4')).then(file => { if (!file.size) throw Error('Empty standard output'); });
+      } catch {
+        dual = false;
+        console.warn('Dual encoding failed, retrying with separate outputs');
+      }
+    }
+    if (!dual) await renderVerticalShortWithSfx(render);
   } catch (error) {
     if (!missingSec) throw error;
     // The recording's picture ran out, not the edit: say so and fetch it again later, with the same layout.
@@ -1976,7 +2023,11 @@ export async function produceClipMedia(
   if (!Number.isFinite(outputDuration) || Math.abs(outputDuration - finalDuration) > 0.25 ||
     !metadata.streams.some(stream => stream.codec_type === 'video' && stream.width === frame.width && stream.height === frame.height) ||
     !metadata.streams.some(stream => stream.codec_type === 'audio')) throw new Error('Invalid rendered streams or duration');
-  await promisify(execFile)('ffmpeg', ['-v', 'error', '-xerror', '-i', output, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], { timeout: cpuStepMs(120_000) });
+  // QA already decodes both streams with -xerror. If a QA filter is unavailable,
+  // still require a clean decode before allowing the clip to go to human review.
+  const verifyDecode = () => promisify(execFile)('ffmpeg', ['-v', 'error', '-xerror', '-i', output, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'], { timeout: cpuStepMs(120_000) });
+  const checkQuality = clipQaEnabled();
+  if (!checkQuality) await verifyDecode();
 
   step('checks');
   // With a music bed, how far it sits under the voice: the render metered both as mixed (MIX_LEVEL_FILES).
@@ -1987,7 +2038,7 @@ export async function produceClipMedia(
   }
   // Finished-clip QA (CLIP_QA_ENABLED=true; docs/HIGHLIGHT_DISCOVERY_PLAN.md, D7): black frames, silence,
   // loudness, clipping and caption accuracy. Any issue sends the clip to review with the reason, never to a feed.
-  if (clipQaEnabled()) {
+  if (checkQuality) {
     let retrim: { leadSec: number; tailSec: number } | null = null;
     try {
       const qa = await runClipQa(output, {
@@ -2021,27 +2072,54 @@ export async function produceClipMedia(
       });
       step('qa');
     } catch (error) {
+      await verifyDecode();
       warnOnce('Clip QA', error);
       // A check that could not run is not a pass: a person looks at the clip before it can post.
       qualityIssue ??= 'The automatic quality check could not run on this clip. Watch it before approving.';
     }
-    if (retrim) throw new DeadEdgesError(retrim.leadSec, retrim.tailSec);
+    if (retrim) throw new DeadEdgesError(retrim.leadSec + (clip.startSec - originalStart), retrim.tailSec);
   }
   stage.message = 'Could not store the rendered MP4.';
+  const uploadStarted = Date.now();
   const outputBytes = (await stat(output)).size;
   if (outputBytes > MAX_SOURCE_BYTES) throw new Error('Rendered video is too large');
   // A plan with a monthly number of HD clips gets a standard-quality file with our mark next to it (services/hd-clips.ts).
   const paired = (await planOf(prisma, clip.workspaceId)).hdClips !== null;
   const objectKey = buildTenantClipObjectKey(clip.workspaceId, clip.id, `${randomUUID()}${paired ? '.hd' : ''}.mp4`);
-  if (paired) {
-    await writeFile(join(directory, 'watermark.png'), WATERMARK_PNG);
-    await promisify(execFile)('ffmpeg', standardFileArgs('output.mp4', 'watermark.png', 'standard.mp4'),
-      { cwd: directory, timeout: cpuStepMs(180_000), maxBuffer: 256 * 1024 });
+  step('storage_prepare');
+  const timer = () => {
+    let start = Date.now();
+    return (name: string) => {
+      const now = Date.now();
+      timings[name] = now - start;
+      start = now;
+    };
+  };
+  const sd = async () => {
+    if (!paired) return;
+    const mark = timer();
+    if (!dual) {
+      await writeFile(join(directory, 'watermark.png'), WATERMARK_PNG);
+      await promisify(execFile)('ffmpeg', standardFileArgs('output.mp4', 'watermark.png', 'standard.mp4'),
+        { cwd: directory, timeout: cpuStepMs(180_000), maxBuffer: 256 * 1024 });
+      mark('sd_encoding');
+    }
     await putFile(storage, standardKeyOf(objectKey)!, join(directory, 'standard.mp4'), 'video/mp4');
-  }
-  await putFile(storage, objectKey, output, 'video/mp4');
-  const thumbnailKey = await storeThumbnail(clip, storage, directory, thumbnailSeekSec(beats, outputDuration));
-  step('upload');
+    mark('sd_upload');
+  };
+  const hd = async () => {
+    const mark = timer();
+    await putFile(storage, objectKey, output, 'video/mp4');
+    mark('hd_upload');
+  };
+  const thumbnailKey = await outputBatch(process.env['PIPELINE_PARALLEL_OUTPUTS'] === 'true', hd, sd,
+    () => storeThumbnail(clip, storage, directory, thumbnailSeekSec(beats, outputDuration), timer()),
+    async image => {
+      const keys = [objectKey, paired ? standardKeyOf(objectKey) : null, image];
+      await Promise.all(keys.map(key => key ? deleteObject(storage, key) : undefined));
+    });
+  // Keep the historical aggregate for dashboards comparing releases.
+  timings.upload = Date.now() - uploadStarted;
   recordStages('render', timings);
   console.info(JSON.stringify({
     level: 'info', event: 'RENDER_STEPS', clipId: clip.id, durationSec: clip.durationSec, ms: timings, sectionCache, reused,
@@ -2065,11 +2143,11 @@ export async function produceClipMedia(
     speech: sourceCues, sound: soundParts, transitionSec: timeline.segments.length > 1 ? blendSec : transitionSec, parts, cutaways, plan: buildEditPlan(parts, beats, timeline.coldOpen),
     ...(timeline.coldOpen ? { coldOpen: timeline.coldOpen } : {}),
   };
-  return { style, objectKey, thumbnailKey, captionUpdate, qualityIssue, durationSec: finalDuration, footageLogos, notes, editReview, retentionRisk, timing: resolved, ...(styleFormat ? { format: styleFormat } : {}) };
+  return { style, objectKey, thumbnailKey, captionUpdate, qualityIssue, durationSec: finalDuration, footageLogos, notes, editReview, retentionRisk, timing: resolved, ...(sourceTrim ? { sourceTrim } : {}), ...(styleFormat ? { format: styleFormat } : {}) };
 }
 
 /** A still frame for the clip grid, next to the MP4. Optional: a failure only means no thumbnail. */
-async function storeThumbnail(clip: ClipJob, storage: S3StorageConfig, directory: string, seekSec: number) {
+async function storeThumbnail(clip: ClipJob, storage: S3StorageConfig, directory: string, seekSec: number, step: (name: string) => void) {
   try {
     // The most typical of about two seconds of frames at the clip's peak line (thumbnailSeekSec): the first second of
     // a stream cut is often the same menu or title card, which made every clip in a grid look alike.
@@ -2077,7 +2155,10 @@ async function storeThumbnail(clip: ClipJob, storage: S3StorageConfig, directory
       '-i', 'output.mp4', '-vf', 'thumbnail=60', '-frames:v', '1', '-q:v', '3', 'thumbnail.jpg'], { cwd: directory, timeout: cpuStepMs(30_000), maxBuffer: 256 * 1024 });
     const image = await readFile(join(directory, 'thumbnail.jpg'));
     const key = buildTenantClipObjectKey(clip.workspaceId, clip.id, `${randomUUID()}.jpg`);
-    return await putBytes(storage, key, image, 'image/jpeg') ? key : null;
+    step('thumbnail_generation');
+    const stored = await putBytes(storage, key, image, 'image/jpeg');
+    step('thumbnail_upload');
+    return stored ? key : null;
   } catch (error) {
     warnOnce('Thumbnail', error);
     return null;
@@ -2162,6 +2243,7 @@ export async function renderStoredClip(prisma: PrismaClient, clip: ClipJob, stor
         where: { id: clip.id, executionStatus: 'RUNNING', renderLeaseAt: lease },
         data: {
           executionStatus: 'COMPLETED', outputMp4Path: objectKey, thumbnailKey, durationMs: Date.now() - startedAt.getTime(), completedAt: new Date(),
+          ...media.sourceTrim,
           // The style is kept with the clip, so later changes to the style or the defaults never alter it.
           editingStyleId: media.style.id, styleJson: media.style.spec ? JSON.stringify(media.style.spec) : null,
           ...captionUpdate,

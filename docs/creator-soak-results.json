@@ -1,0 +1,173 @@
+{
+  "source": "speed-inference-source.mp4",
+  "elapsedSeconds": 7205.421,
+  "completed": 504,
+  "attempts": 504,
+  "verifiedFiles": 1512,
+  "workerCompletions": [
+    168,
+    168,
+    168
+  ],
+  "workerRestarts": 0,
+  "medianMs": 40337,
+  "p95Ms": 53975,
+  "lifecycleEmails": 0,
+  "publishPosts": 0,
+  "batches": [
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 515.301,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 41984,
+      "p95": 50596,
+      "perHour": 252
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 669.916,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 52852,
+      "p95": 74463,
+      "perHour": 193
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 571.12,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 44906,
+      "p95": 64867,
+      "perHour": 227
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 494.341,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 40124,
+      "p95": 48099,
+      "perHour": 262
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 486.242,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39690,
+      "p95": 47598,
+      "perHour": 267
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 484.264,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39504,
+      "p95": 47511,
+      "perHour": 268
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 475.153,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 37831,
+      "p95": 48093,
+      "perHour": 273
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 484.259,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39734,
+      "p95": 49909,
+      "perHour": 268
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 484.272,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39461,
+      "p95": 47953,
+      "perHour": 268
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 475.238,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 38741,
+      "p95": 47136,
+      "perHour": 273
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 476.257,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39000,
+      "p95": 46247,
+      "perHour": 272
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 483.273,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39761,
+      "p95": 47597,
+      "perHour": 268
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 480.239,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 39278,
+      "p95": 47427,
+      "perHour": 270
+    },
+    {
+      "n": 36,
+      "peak": 3,
+      "elapsed": 519.559,
+      "files": 108,
+      "earlyTrims": 15,
+      "attempts": 36,
+      "p50": 41600,
+      "p95": 55025,
+      "perHour": 249
+    }
+  ]
+}

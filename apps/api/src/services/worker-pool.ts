@@ -234,7 +234,13 @@ function cappedKind(kind: TaskKind): CappedWorkKind | null {
  * Whether a workspace may start another job of `kind`: under its plan's total `workerConcurrency` and, for
  * analysis and renders, under that kind's cap (planKindCaps). Publish and metrics tasks count toward the total only.
  */
-export function hasRoomFor(kind: TaskKind, running: RunningCounts, plan: { workerConcurrency: number }) {
+export function hasRoomFor(kind: TaskKind, running: RunningCounts, plan: { workerConcurrency: number; id?: string }, firstClip = false) {
+  if (plan.workerConcurrency === 1 && running.total === 1) {
+    const pairing = (kind === 'RENDER' && running.ANALYZE === 1) || (kind === 'ANALYZE' && running.RENDER === 1);
+    if (pairing && plan.id === 'STARTER' && process.env['WORKER_SPLIT_CONCURRENCY'] === 'true') return true;
+    if (pairing && kind === 'RENDER' && firstClip && plan.id === 'FREE' &&
+        process.env['PIPELINE_FAST_FIRST_RENDER'] === 'true') return true;
+  }
   if (running.total >= plan.workerConcurrency) return false;
   const caps = planKindCaps(plan);
   const capped = cappedKind(kind);
@@ -418,9 +424,22 @@ export async function nextTask({ prisma, storage, analyzer, queues: wanted = new
       return { workspaceId: workspace.id, kind: 'PUBLISH', subjectId: due.id, run: () => publishClipPost(prisma, due.id, workspace.id, false, true) };
     }
     const running = countRunning(runningByWorkspace.get(workspace.id) ?? new Map(), workspace.id);
-    if (running.total >= plan.workerConcurrency) continue;
+    const full = running.total >= plan.workerConcurrency;
+    const candidateException = full && !restricted && takes('RENDER') && plan.id === 'FREE' &&
+      hasRoomFor('RENDER', running, plan, true);
+    if (full && !candidateException && !hasRoomFor('RENDER', running, plan) && !hasRoomFor('ANALYZE', running, plan)) continue;
+    let firstClip = false;
     const pick = async (): Promise<Omit<PoolTask, 'workspaceId'> | null> => {
-      if (!askedOnly && takes('PUBLISH') && await autoPublishAllowed(prisma, workspace.id)) {
+      if (candidateException) {
+        const clip = (await readyClips(prisma, workspace.id, 5, undefined, true)).find(row => !claimedSubjects.has(row.id));
+        if (!clip?.sourceVideoId) return null;
+        firstClip = !!await prisma.channelVideo.findFirst({
+          where: { workspaceId: workspace.id, id: clip.sourceVideoId, firstClipReadyAt: null, requestedAt: { not: null } },
+          select: { id: true },
+        });
+        return firstClip ? { kind: 'RENDER', subjectId: clip.id, run: () => renderStoredClip(prisma, clip, storage) } : null;
+      }
+      if (!full && !askedOnly && takes('PUBLISH') && await autoPublishAllowed(prisma, workspace.id)) {
         // Autopilot approves clips whose review window has passed, so they post without waiting for the next tick.
         await autoApproveClips(prisma, workspace.id);
         const post = (await readyPosts(prisma, workspace.id, 5)).find(row => !claimedSubjects.has(row.id));
@@ -442,7 +461,7 @@ export async function nextTask({ prisma, storage, analyzer, queues: wanted = new
         const source = (await readySources(prisma, workspace.id, 5, askedOnly || !plan.watching)).find(row => !claimedSubjects.has(row.id));
         if (source) return { kind: 'ANALYZE', subjectId: source.id, run: () => analyzeSource(prisma, source.id, storage, analyzer) };
       }
-      if (askedOnly || !takes('METRICS')) return null;
+      if (full || askedOnly || !takes('METRICS')) return null;
       // 24 h and 72 h engagement snapshots: cheap, and never ahead of producing clips.
       const post = (await dueMetricPosts(prisma, workspace.id, 5)).find(row => !claimedSubjects.has(row.id));
       if (post) {
@@ -460,7 +479,7 @@ export async function nextTask({ prisma, storage, analyzer, queues: wanted = new
     // reserve with no await in between. The task's own claim follows within the turn.
     if (!await takeTurn(prisma, workspace.id)) continue;
     const dbRunning = await runningJobIds(prisma, workspace.id);
-    if (claimedSubjects.has(task.subjectId) || !hasRoomFor(task.kind, countRunning(dbRunning, workspace.id), plan)) continue;
+    if (claimedSubjects.has(task.subjectId) || !hasRoomFor(task.kind, countRunning(dbRunning, workspace.id), plan, firstClip)) continue;
     reserve(workspace.id, task.subjectId, task.kind);
     return { ...task, workspaceId: workspace.id };
   }

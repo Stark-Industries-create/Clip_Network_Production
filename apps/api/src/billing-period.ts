@@ -150,7 +150,7 @@ const AUTOMATION_OFFERS = {
 /** The 402 answer when the plan does not include this automatic work, or null when it does. */
 export async function automationRefusal(db: PrismaClient, workspaceId: string, what: keyof typeof AUTOMATION_OFFERS) {
   if (await (what === 'WATCH' ? watchingAllowed : automationAllowed)(db, workspaceId)) return null;
-  return { success: false as const, errorCode: 'PLAN_LIMIT_REACHED' as const, error: AUTOMATION_OFFERS[what] };
+  return { success: false as const, errorCode: 'PLAN_LIMIT_REACHED' as const, feature: what, error: AUTOMATION_OFFERS[what] };
 }
 
 /**

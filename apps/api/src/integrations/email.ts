@@ -475,7 +475,7 @@ function renderEmailParts(kind: EmailTemplateKind, params: EmailParams): Rendere
  * Dispatches transactional email via Resend REST API when RESEND_API_KEY is configured.
  * Never logs raw verification/reset tokens!
  */
-export async function sendTransactionalEmail(params: { to: string; kind: EmailTemplateKind } & EmailParams): Promise<{ delivered: boolean; mode: 'RESEND_LIVE' | 'SANDBOX_LOG'; providerId?: string; error?: string }> {
+export async function sendTransactionalEmail(params: { to: string; kind: EmailTemplateKind; idempotencyKey?: string } & EmailParams): Promise<{ delivered: boolean; mode: 'RESEND_LIVE' | 'SANDBOX_LOG'; providerId?: string; error?: string }> {
   const rendered = renderBrandedEmail(params.kind, params);
   const apiKey = process.env['RESEND_API_KEY']?.trim();
   const from = process.env['EMAIL_FROM']?.trim() || 'Clip Network <noreply@clipnetwork.io>';
@@ -498,6 +498,7 @@ export async function sendTransactionalEmail(params: { to: string; kind: EmailTe
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
+          ...(params.idempotencyKey ? { 'Idempotency-Key': params.idempotencyKey } : {}),
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({

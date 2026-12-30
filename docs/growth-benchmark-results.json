@@ -1,0 +1,127 @@
+{
+  "fixture": "synthetic local, one hour per source",
+  "cpu": "Ryzen 7 5700X",
+  "gpu": "RTX 3050 6GB",
+  "exports": {
+    "input": {
+      "input": {
+        "codec_type": "video",
+        "width": 1920,
+        "height": 1080,
+        "duration": "3600.093229",
+        "tags": {
+          "encoder": "Lavc63.1.102 libx264"
+        }
+      },
+      "bytes": 1837960543,
+      "n": 12,
+      "slots": 2
+    },
+    "batches": [
+      {
+        "encoder": "libx264",
+        "pairedStandard": false,
+        "fallbacks": 0,
+        "n": 12,
+        "slots": 2,
+        "wallMs": 96647,
+        "p50": 16372,
+        "p95": 17218,
+        "clipsPerHour": 447,
+        "bytes": 189724805
+      },
+      {
+        "encoder": "libx264",
+        "pairedStandard": true,
+        "fallbacks": 0,
+        "n": 12,
+        "slots": 2,
+        "wallMs": 82785,
+        "p50": 13118,
+        "p95": 14881,
+        "clipsPerHour": 522,
+        "bytes": 191467647
+      },
+      {
+        "encoder": "h264_nvenc",
+        "pairedStandard": false,
+        "fallbacks": 0,
+        "n": 12,
+        "slots": 2,
+        "wallMs": 70817,
+        "p50": 11524,
+        "p95": 12435,
+        "clipsPerHour": 610,
+        "bytes": 397745921
+      },
+      {
+        "encoder": "h264_nvenc",
+        "pairedStandard": true,
+        "fallbacks": 0,
+        "n": 12,
+        "slots": 2,
+        "wallMs": 60604,
+        "p50": 9617,
+        "p95": 11339,
+        "clipsPerHour": 713,
+        "bytes": 398006898
+      }
+    ]
+  },
+  "worker": {
+    "cpuLimit": 8,
+    "full": {
+      "status": "READY",
+      "partial": false,
+      "seconds": 3600,
+      "wallSec": 257.07082585899997,
+      "realtime": 14.003922802094056,
+      "windows": 30,
+      "steps": {
+        "meta": 73,
+        "captions": 1,
+        "audio": 248,
+        "decode": 1037,
+        "signals": 730,
+        "language": 5,
+        "transcribe": 218714,
+        "diarize": 35571,
+        "rank": 655,
+        "refine": 0,
+        "write": 26
+      },
+      "hostedSeconds": 0,
+      "transcriptSource": "WHISPER"
+    },
+    "partial": {
+      "status": "READY",
+      "partial": true,
+      "seconds": 3600,
+      "wallSec": 58.14189532300001,
+      "realtime": null,
+      "windows": 6,
+      "steps": {
+        "meta": 81,
+        "captions": 1,
+        "audio": 289,
+        "decode": 1276,
+        "signals": 737,
+        "language": 4,
+        "transcribe": 51652,
+        "diarize": 4047,
+        "rank": 40,
+        "refine": 0,
+        "write": 4
+      },
+      "hostedSeconds": 0,
+      "transcriptSource": "WHISPER"
+    },
+    "clip": {
+      "firstPlayableSec": 82.02884934800001,
+      "highlights": 2,
+      "captionCues": 25,
+      "durationSec": 71.37,
+      "verifiedFiles": 2
+    }
+  }
+}

@@ -5,6 +5,10 @@
  * Free who has no finished clip yet and to someone who already pays (BillingView).
  */
 
+export function inviteInstead(available?: boolean, restricted?: boolean) {
+  return available === false && !restricted;
+}
+
 export type PaidPlan = 'STARTER' | 'PRO' | 'ENTERPRISE';
 
 const PAID: readonly PaidPlan[] = ['STARTER', 'PRO', 'ENTERPRISE'];
@@ -20,6 +24,14 @@ export function parsePlanParam(raw: string | null | undefined): PaidPlan | null 
 
 /** The plans, opened over the current page (components/PlanPicker.tsx). */
 export const PLANS_HREF = '/settings/billing#plans';
+
+/** Decline automatic checkout if the saved workspace or billing period is unavailable. */
+export function checkoutInterval(params: URLSearchParams, workspaceId: string, yearlyAvailable: boolean): BillingInterval | null {
+  if (params.has('workspace') && params.get('workspace') !== workspaceId) return null;
+  const interval = params.get('interval') ?? 'month';
+  if (interval === 'month') return 'month';
+  return interval === 'year' && yearlyAvailable ? 'year' : null;
+}
 
 /** The billing page with that plan's checkout opening at once. */
 export function checkoutHref(plan: PaidPlan) {

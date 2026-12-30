@@ -12,6 +12,8 @@ import { coverFilter, facecamSplitFilterParts, landscapeFilterParts, pipFilterPa
 import { isLandscape, VERTICAL_FRAME, type FrameSize } from './frame.js';
 
 export interface RenderVerticalClipOptions {
+  /** Also encode standard.mp4 using watermark.png in the private render directory. */
+  pairedStandard?: boolean;
   sourceVideoPath: string;
   outputMp4Path: string;
   segments: ReadonlyArray<{ startSec: number; endSec: number }>;
@@ -197,7 +199,9 @@ export function sourceRuns(segments: ReadonlyArray<{ startSec: number; endSec: n
     if (idx === 0 || seg.startSec < segments[idx - 1]!.startSec) runs.push([idx]);
     else runs.at(-1)!.push(idx);
   });
-  if (runs.length === 1) return [{ parts: runs[0]!, seekSec: 0, readSec: null }];
+  // A chronological cut can still start hours into a recording. Bound decoding
+  // to that cut too, retaining the original path for short leading handles.
+  if (runs.length === 1 && segments[0]!.startSec < 2) return [{ parts: runs[0]!, seekSec: 0, readSec: null }];
   return runs.map((parts) => {
     const seekSec = Math.max(0, Number((segments[parts[0]!]!.startSec - 0.5).toFixed(3)));
     return { parts, seekSec, readSec: Math.max(...parts.map((idx) => segments[idx]!.endSec)) - seekSec + 0.5 };
@@ -303,7 +307,12 @@ export async function renderVerticalShortWithSfx(
     filterParts.push(`[${input}:v]${parts.length > 1 ? `split=${parts.length}` : 'null'}${labels('vsrc')}`);
   });
   // The safety options count for one input only, so each gets them.
+  // In CPU-limited containers FFmpeg can see the host's full core count.
+  // Apply an explicit operator limit to the decoder, filters and SD encoder too.
+  const explicitThreads = encoderThreads({ CLIP_FFMPEG_THREADS: process.env['CLIP_FFMPEG_THREADS'] });
+  const videoThreads = explicitThreads ? ['-threads:v', String(explicitThreads)] : [];
   const sourceInputs = runs.flatMap(({ seekSec, readSec }) => ['-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0',
+    ...videoThreads,
     ...(inputSeekSec + seekSec > 0 ? ['-ss', (inputSeekSec + seekSec).toFixed(3)] : []),
     ...(readSec ? ['-t', readSec.toFixed(3)] : []), '-i', path.resolve(opts.sourceVideoPath)]);
   segments.forEach((seg, idx) => {
@@ -497,6 +506,13 @@ export async function renderVerticalShortWithSfx(
     { cwd: outDir, timeout: encodeTimeoutMs(outputSec), maxBuffer: 8 * 1024 * 1024 });
   }
 
+  const dual = opts.pairedStandard === true;
+  const soundLabel = soundFile ? `${runs.length}:a` : `[${sfxGraph.outputLabel}]`;
+  const trimmed = `${filterParts.join(';')};[vout]trim=duration=${outputSec.toFixed(3)}`;
+  const outputs = dual ? trimmed + ' ,split=2[vcut][sdin];' +
+    "[sdin]scale='if(gt(iw,ih),-2,540)':'if(gt(iw,ih),540,-2)'[small];" +
+    `[small][${runs.length + (soundFile ? 1 : 0)}:v]overlay=14:H*0.028[sdout]` +
+    (soundFile ? '' : `;${soundLabel}asplit=2[hdAudio][sdAudio]`) : trimmed + '[vcut]';
   const encode = (encoder: string[]) => run(
     'ffmpeg',
     [
@@ -505,11 +521,13 @@ export async function renderVerticalShortWithSfx(
       '-hide_banner', '-loglevel', 'error',
       ...sourceInputs,
       ...(soundFile ? ['-i', soundFile] : []),
+      ...(dual ? ['-i', 'watermark.png'] : []),
       // Cut to length once more at the very end: FFmpeg 5.1 (the production image) holds the last picture until the
       // source's next one, so a recording whose picture changes about once a second came out up to a second too long.
-      '-filter_complex', `${filterParts.join(';')};[vout]trim=duration=${outputSec.toFixed(3)}[vcut]`,
+      ...(explicitThreads ? ['-filter_complex_threads', String(explicitThreads)] : []),
+      '-filter_complex', outputs,
       '-map', '[vcut]',
-      '-map', soundFile ? `${runs.length}:a` : `[${sfxGraph.outputLabel}]`,
+      '-map', dual && !soundFile ? '[hdAudio]' : soundLabel,
       ...encoder,
       // Constant 30 fps (the filter graph already makes 30), stereo AAC-LC at 48 kHz.
       '-fps_mode', 'cfr',
@@ -523,6 +541,11 @@ export async function renderVerticalShortWithSfx(
       '-metadata', `creation_time=${new Date().toISOString()}`,
       '-movflags', '+faststart',
       path.resolve(opts.outputMp4Path),
+      ...(dual ? ['-map', '[sdout]', '-map', soundFile ? soundLabel : '[sdAudio]',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-pix_fmt', 'yuv420p',
+        ...videoThreads,
+        '-fps_mode', 'cfr', '-c:a', 'aac', '-b:a', '96k', '-ar', '48000', '-ac', '2',
+        '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', 'standard.mp4'] : []),
     ],
     { cwd: outDir, timeout: encodeTimeoutMs(outputSec), maxBuffer: 8 * 1024 * 1024 },
   );

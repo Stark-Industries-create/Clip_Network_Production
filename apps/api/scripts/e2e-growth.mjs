@@ -1,0 +1,89 @@
+// Run inside the isolated local API container only. No real email provider or payment gateway.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { createPrismaClient } from '../dist/db.js';
+import { computeWebhookSignature } from '../dist/auth.js';
+import { SAAS_PLANS } from '@clip-network/shared';
+
+const dbUrl = new URL(process.env.DATABASE_URL);
+assert.equal(dbUrl.hostname, 'cn-growth-pg');
+assert.equal(dbUrl.pathname, '/growth');
+assert.equal(process.env.NODE_ENV, 'development');
+assert(!process.env.RESEND_API_KEY && !process.env.GROWTH_APPROVED_CAMPAIGNS);
+const db = createPrismaClient('api');
+const id = randomUUID();
+let token;
+async function request(path, body, expected = 200, signature) {
+  const headers = {};
+  if (body) headers['content-type'] = 'application/json';
+  if (token && !signature) headers.authorization = 'Bearer ' + token;
+  if (signature) headers['x-billing-signature'] = signature;
+  const res = await fetch('http://127.0.0.1:4100/api/v1/' + path, {
+    method: body ? 'POST' : 'GET', headers, body: JSON.stringify(body), redirect: 'error',
+  });
+  const json = await res.json();
+  assert.equal(res.status, expected, path + ' returned ' + res.status + ' ' + (json.errorCode ?? ''));
+  return json.data;
+}
+try {
+  const preview = 'admin/email/growth-preview';
+  await request(preview, undefined, 401);
+  const account = await request('auth/register', { name: 'Local Owner', workspaceName: 'Local Studio',
+    email: id + '@fixture.test', password: 'LocalFixture123!', termsAccepted: true }, 201);
+  token = account.token;
+  assert(token);
+  await request('auth/verify-email', { token: account.devVerificationToken });
+  await request(preview, undefined, 403);
+  const workspaceId = account.workspace.id;
+  const { id: creatorId } = await db.creatorAccount.create({ data: { workspaceId, handle: id, displayName: 'Local channel',
+    platform: 'TWITCH', channelUrl: 'https://fixture.test/' + id } });
+  const plans = await fetch('http://127.0.0.1:4100/api/v1/billing/plans');
+  assert.equal((await plans.json()).meta.checkoutAvailable, false);
+  const trialPath = 'billing/automation-trial';
+  const start = { action: 'start', creatorId };
+  await request(trialPath, start, 403);
+  await db.clipJob.create({ data: { workspaceId, creatorId, sourceUrl: 'https://fixture.test/' + id, title: 'Local clip',
+    startSec: 0, endSec: 30, durationSec: 30, transcript: '', layout: 'AUTO', captionStyle: '', assScript: '',
+    compliancePassed: true, complianceScore: 100, complianceReportJson: '{}', executionStatus: 'COMPLETED',
+    approvalStatus: 'AWAITING_APPROVAL', completedAt: new Date(Date.now() - 86400000) } });
+  assert.equal((await request('workspace/highlights?since=' + (Date.now() - 4 * 86400000))).waiting, 1);
+  assert.equal((await request('workspace/highlights?since=' + (Date.now() - 2 * 86400000))).waiting, 0);
+  assert.equal((await request('workspace/highlights')).downloaded, false);
+  await db.workspace.update({ where: { id: workspaceId }, data: { hdClipsUsed: 3 } });
+  const offer = () => request('billing/offer');
+  assert.equal((await offer()).kind, 'trial');
+  await request(trialPath, start);
+  await request(trialPath, start, 409);
+  assert.equal((await offer()).kind, 'trial-active');
+  await db.automationTrial.update({ where: { workspaceId }, data: { clipsUsed: 5 } });
+  assert.equal((await offer()).kind, 'trial-ended');
+  await request('billing/offer-event', { event: 'CLICKED', placement: 'trial-ended' });
+  await request(trialPath, { action: 'stop' });
+  assert.equal((await offer()).kind, 'hd');
+  await db.user.update({ where: { id: account.user.id }, data: { systemRole: 'SUPER_ADMIN' } });
+  token = undefined;
+  token = (await request('auth/login', { email: id + '@fixture.test', password: 'LocalFixture123!' })).token;
+  assert(token);
+  const before = await db.lifecycleEmail.count();
+  const report = await request(preview);
+  assert(report.rows.every(row => !row.enabled));
+  const hd = report.rows.find(row => row.key === 'hd');
+  assert(hd.offer + hd.holdout >= 1);
+  assert.equal(await db.lifecycleEmail.count(), before);
+  const growth = await request('admin/console/growth');
+  assert(growth.trials.stopped >= 1);
+  assert.equal(growth.baseline.emails.length, 5);
+  assert.equal(growth.baseline.invited, 0);
+  const payment = { eventId: id, eventType: 'checkout.session.completed', workspaceId, planTier: 'STARTER',
+    amountCents: SAAS_PLANS.STARTER.priceMonthlyUsd * 100 };
+  const hook = 'billing/webhook';
+  await request(hook, payment, 401, 'invalid');
+  const upgraded = await request(hook, payment, 200, computeWebhookSignature(JSON.stringify(payment)));
+  assert.equal(upgraded.workspace.planTier, 'STARTER');
+  assert.equal(await offer(), null);
+  const after = await request(preview);
+  const remaining = after.rows.find(row => row.key === 'hd');
+  assert.equal(remaining.offer + remaining.holdout, hd.offer + hd.holdout - 1);
+  assert.equal(await db.lifecycleEmail.count(), before);
+  console.log('PASS registration, verification, access, trial limits, offers, admin preview, signed sandbox upgrade and paid suppression');
+} finally { await db.$disconnect(); }

@@ -1,0 +1,128 @@
+[
+  {
+    "n": 6,
+    "peak": 3,
+    "elapsed": 151.625,
+    "starts": [
+      0,
+      5,
+      10,
+      16,
+      21,
+      27
+    ],
+    "files": 18,
+    "earlyTrims": 0,
+    "attempts": 6,
+    "p50": 58540,
+    "p95": 96735,
+    "perHour": 142,
+    "source": "raj-source.mp4",
+    "repeat": false,
+    "meanStageMs": {
+      "framing": 10986,
+      "transcribe": 44138,
+      "render": 12166,
+      "qa": 2132
+    }
+  },
+  {
+    "n": 6,
+    "peak": 3,
+    "elapsed": 89.446,
+    "starts": [
+      0,
+      64,
+      129,
+      193,
+      258,
+      323
+    ],
+    "files": 18,
+    "earlyTrims": 0,
+    "attempts": 6,
+    "p50": 44288,
+    "p95": 50502,
+    "perHour": 241,
+    "source": "episode.mp4",
+    "repeat": false,
+    "meanStageMs": {
+      "framing": 10712,
+      "transcribe": 12945,
+      "render": 16607,
+      "qa": 2717
+    }
+  },
+  {
+    "n": 3,
+    "peak": 3,
+    "elapsed": 156.045,
+    "starts": [
+      0,
+      2,
+      4
+    ],
+    "files": 9,
+    "earlyTrims": 0,
+    "attempts": 4,
+    "p50": 107714,
+    "p95": 107774,
+    "perHour": 69,
+    "source": "clip-262s-v2.mp4",
+    "repeat": false,
+    "meanStageMs": {
+      "framing": 47797,
+      "transcribe": 20700,
+      "render": 16176,
+      "qa": 2260
+    }
+  },
+  {
+    "n": 3,
+    "peak": 3,
+    "elapsed": 101.661,
+    "starts": [
+      0,
+      2,
+      5
+    ],
+    "files": 9,
+    "earlyTrims": 0,
+    "attempts": 3,
+    "p50": 100893,
+    "p95": 101006,
+    "perHour": 106,
+    "source": "We-have-an-amazing-suite-of-instruments.mp4",
+    "repeat": false,
+    "meanStageMs": {
+      "framing": 51224,
+      "transcribe": 27020,
+      "render": 19020,
+      "qa": 2761
+    }
+  },
+  {
+    "n": 3,
+    "peak": 3,
+    "elapsed": 135.737,
+    "starts": [
+      0,
+      2,
+      4
+    ],
+    "files": 9,
+    "earlyTrims": 0,
+    "attempts": 4,
+    "p50": 89735,
+    "p95": 92128,
+    "perHour": 80,
+    "source": "clip-262s-v2.mp4",
+    "repeat": true,
+    "meanStageMs": {
+      "framing": 41390,
+      "transcribe": 15330,
+      "render": 15088,
+      "qa": 2394
+    }
+  }
+]

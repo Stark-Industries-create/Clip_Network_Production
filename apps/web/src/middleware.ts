@@ -1,4 +1,4 @@
-import { NextResponse, type NextRequest } from 'next/server';
+import { NextResponse, type NextFetchEvent, type NextRequest } from 'next/server';
 import { buildContentSecurityPolicy } from '@/lib/csp';
 import { hostSplit, isSitePath } from '@/lib/hosts';
 
@@ -69,7 +69,7 @@ function setAttributionCookie(request: NextRequest, response: NextResponse) {
   });
 }
 
-export function middleware(request: NextRequest) {
+export function middleware(request: NextRequest, event?: NextFetchEvent) {
   const redirect = wrongHostRedirect(request);
   if (redirect) return redirect;
   const nonce = btoa(crypto.randomUUID());
@@ -88,6 +88,20 @@ export function middleware(request: NextRequest) {
   const path = request.nextUrl.pathname;
   if (!PUBLIC_PATHS.has(path) && !isSitePath(path)) response.headers.set('X-Robots-Tag', 'noindex, nofollow');
   setAttributionCookie(request, response);
+  const key = process.env.GROWTH_COUNTER_SECRET;
+  const endpoint = process.env.GROWTH_COUNTER_API_ORIGIN;
+  if (event && key && endpoint && request.method === 'GET' && request.headers.get('accept')?.includes('text/html')
+      && !request.headers.has('rsc') && !request.headers.has('next-router-prefetch')) {
+    let target: URL;
+    try { target = new URL('/api/v1/internal/growth-count', endpoint); } catch { return response; }
+    const count = (kind: string, bucket: string) => event.waitUntil(fetch(target, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-growth-key': key },
+      body: JSON.stringify({ kind, bucket }), redirect: 'error', signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(2000) : null,
+    }).catch(() => undefined));
+    if (PUBLIC_PATHS.has(path) || isSitePath(path)) count('page', path.startsWith('/guides/') ? '/guides' : path);
+    const from = request.nextUrl.searchParams.get('from');
+    if (from && ['digest', 'checkout', 'growth', 'winback', 'nudge'].includes(from)) count('email', from);
+  }
   return response;
 }
 

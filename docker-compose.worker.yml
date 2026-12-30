@@ -43,6 +43,15 @@ services:
       # Work files in RAM (shm_size above), counted inside mem_limit.
       TMPDIR: /dev/shm
       WORKER_QUEUES: analysis,render
+      GROWTH_AUTOMATION_TRIAL: ${GROWTH_AUTOMATION_TRIAL:-false}
+      PIPELINE_PARALLEL_OUTPUTS: ${PIPELINE_PARALLEL_OUTPUTS:-false}
+      PIPELINE_DUAL_ENCODING: ${PIPELINE_DUAL_ENCODING:-false}
+      PIPELINE_SIGNAL_CACHE: ${PIPELINE_SIGNAL_CACHE:-false}
+      PIPELINE_HOSTED_FIRST_PASS: ${PIPELINE_HOSTED_FIRST_PASS:-false}
+      PIPELINE_FAST_FIRST_RENDER: ${PIPELINE_FAST_FIRST_RENDER:-false}
+      WORKER_SPLIT_CONCURRENCY: ${WORKER_SPLIT_CONCURRENCY:-false}
+      WORKER_DELAYED_RETRIES: ${WORKER_DELAYED_RETRIES:-false}
+      FREE_TRANSCRIPTION_HOURS: ${FREE_TRANSCRIPTION_HOURS:-250}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
       # One more place that only checks recordings of paying customers, while hosted transcription is on. always: also
       # without it. off: none. The admin's Connected services can change it.

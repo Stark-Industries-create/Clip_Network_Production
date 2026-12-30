@@ -97,6 +97,7 @@ export interface AnalysisCost {
   windowsGated?: number;
   /** Windows a first pass transcribed (first-pass.ts). */
   firstPassWindows?: number;
+  signalCacheHits?: number;
   /** A quick first pass on a recording without a whisper scan: how many moments it refined (first-pass.ts). */
   firstPassRefined?: number;
   /** The audio came in parallel byte ranges (fast-audio.ts) rather than through yt-dlp. */
@@ -923,6 +924,10 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
           const text = error instanceof Error ? error.message : '';
           if (signal.aborted || request.platform !== 'YOUTUBE' || !isYouTubeBlocked(text)) throw error;
           noteYouTubeBlocked(args);
+          if (process.env['WORKER_DELAYED_RETRIES'] === 'true') {
+            // The scheduler already defers blocked recordings without charging a failed attempt.
+            return { status: 'NOT_READY', reason: YOUTUBE_BLOCKED_REASON, blocked: true };
+          }
           console.warn('YouTube refused the audio download; retrying through a new proxy address');
           await new Promise(resolve => setTimeout(resolve, options.blockedRetryMs ?? YOUTUBE_RETRY_AFTER_BLOCK_MS));
           for (const name of await readdir(directory)) if (name.startsWith('audio.') && name !== audio) await rm(join(directory, name), { force: true });
@@ -956,13 +961,28 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       const signalWindows = Array.from({ length: Math.ceil(durationSec / SIGNAL_WINDOW_SEC) }, (_, i) => i * SIGNAL_WINDOW_SEC);
       const signalResults = await runPool(signalWindows, processes, async (start) => {
         const end = Math.min(durationSec, start + SIGNAL_WINDOW_SEC);
+        // Scope to the recording manifest and part boundaries. Live windows can change under the same URL.
+        const cache = process.env['PIPELINE_SIGNAL_CACHE'] === 'true' && !request.live && signalWindows.length > 1;
+        const key = `signals/v1-${offsetSec}-${start}-${end}.json`;
+        if (cache) {
+          const saved = await getJson<{ signals: { peaks: number[]; beats: number[] };
+            silences: { startSec: number; endSec: number }[] }>(key).catch(() => null);
+          if (Array.isArray(saved?.signals?.peaks) && saved.signals.peaks.every(Number.isFinite) &&
+              Array.isArray(saved.signals.beats) && saved.signals.beats.every(Number.isFinite) &&
+              Array.isArray(saved.silences) && saved.silences.every(s => Number.isFinite(s?.startSec) && Number.isFinite(s?.endSec))) {
+            cost.signalCacheHits = (cost.signalCacheHits ?? 0) + 1;
+            return saved;
+          }
+        }
         const { stderr } = await run('ffmpeg', ['-hide_banner', '-ss', String(start), '-t', String(end - start), '-i', audio, '-af',
           'silencedetect=n=-35dB:d=0.3,asetnsamples=n=8000,astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level',
           '-f', 'null', '-'], { cwd: directory, timeout: cpuStepMs(600_000), maxBuffer: 64 * 1024 * 1024, signal });
-        return {
+        const result = {
           signals: readRecordingSignals(stderr, start, end),
           silences: readSilences(stderr, end - start).map(s => ({ startSec: s.startSec + start, endSec: s.endSec + start })),
         };
+        if (cache) await put(key, JSON.stringify(result)).catch(() => console.warn('Could not cache recording signals'));
+        return result;
       });
       const beats = [...replayPeaks];
       const peaks: number[] = [];
@@ -978,6 +998,7 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       let cues: TimedSpeechCue[];
       /** Set on a first pass: the stretches of windows it transcribed. */
       let partialRuns: number[][] | null = null;
+      const windowSec = hosted ? HOSTED_WINDOW_SEC : WHISPER_WINDOW_SEC;
       if (captioned) {
         // Caption word times run together; the audio's own pauses mark where sentences end.
         snapWordsToPauses(words, silences);
@@ -985,7 +1006,6 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       } else {
         // Whole-recording transcription, resumable window by window, several windows at once.
         cost.transcriptSource = 'WHISPER';
-        const windowSec = hosted ? HOSTED_WINDOW_SEC : WHISPER_WINDOW_SEC;
         // Long recordings: only their strongest windows (loud, most replayed, chat bursts) are transcribed at all.
         const budget = transcriptionBudget(durationSec, captioned);
         const fullPlan = planTranscriptionWindows({ durationSec, windowSec, silences, peaks, replayPeaks,
@@ -993,8 +1013,10 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
         if (budget.gated) cost.windowsGated = fullPlan.later.length;
         // A first pass transcribes only the strongest stretches now; the rest when the recording comes back.
         const ranked = budget.gated ? fullPlan.first : [...fullPlan.first, ...fullPlan.later];
-        const plan = request.firstPass && !hosted && firstPassWorthIt(ranked.length, processes)
-          ? { ...fullPlan, ...firstPassWindows(ranked, firstPassTopWindows(processes)) } : fullPlan;
+        const quick = hosted ? process.env['PIPELINE_HOSTED_FIRST_PASS'] === 'true' && ranked.length >= 5
+          : firstPassWorthIt(ranked.length, processes);
+        const plan = request.firstPass && quick
+          ? { ...fullPlan, ...firstPassWindows(ranked, hosted ? 1 : firstPassTopWindows(processes)) } : fullPlan;
         if (plan !== fullPlan) partialRuns = contiguousRuns(plan.first);
         cost.windowsSkipped = plan.skipped.length;
         const done = savedWindows(await getJson('progress.json'), durationSec, windowSec);
@@ -1155,7 +1177,7 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       if (!candidates.length) {
         candidates = partialRuns
           // One moment per transcribed stretch, chosen from that stretch's lines only, so it never spans untranscribed audio.
-          ? bestPerStretch(partialRuns, WHISPER_WINDOW_SEC, durationSec, (from, to) => selectHighlights({
+          ? bestPerStretch(partialRuns, windowSec, durationSec, (from, to) => selectHighlights({
             ...manifest, cues: labelled.filter(cue => cue.startSec >= from && cue.endSec <= to),
           }, request.score, 1, request.lengths)[0])
           : selectHighlights(manifest, request.score, poolLimit, request.lengths);

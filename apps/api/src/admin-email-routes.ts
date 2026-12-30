@@ -12,6 +12,7 @@ import { SharedRateLimiter } from './services/rate-limit.js';
 import { NEAR_LIMIT_EMAIL, NUDGES, TIPS_FOOTER, digestEmail, digestMessage, digestStats, unfinishedCheckoutEmail, wantsTips, winbackEmail } from './services/lifecycle-emails.js';
 import { emailClips, unsubscribeUrl } from './services/email-links.js';
 import { loadUpgradeReady } from './services/saas-kpis.js';
+import { previewGrowthCampaigns } from './services/lifecycle-emails.js';
 import { APPROVAL_REMINDER_EMAIL } from './services/approval-reminder.js';
 import { WAITLIST_APPROVED_EMAIL, WAITLIST_JOINED_EMAIL } from './waitlist-routes.js';
 
@@ -240,7 +241,11 @@ export async function broadcastAudience(prisma: PrismaClient, filters: Broadcast
   const and: Prisma.UserWhereInput[] = [];
   if (filters.plan) and.push({ memberships: { some: { workspace: { planTier: filters.plan } } } });
   if (filters.noClip) and.push({ memberships: { none: { workspace: { clips: { some: { executionStatus: 'COMPLETED' } } } } } });
-  if (filters.hitLimit) and.push({ memberships: { some: { workspace: { conversionEvents: { some: { eventName: 'LIMIT_REACHED' } } } } } });
+  if (filters.hitLimit) and.push({ memberships: {
+    some: { role: 'OWNER', workspace: { planTier: 'FREE', deletionScheduledAt: null,
+      conversionEvents: { some: { eventName: 'LIMIT_REACHED', createdAt: { gte: new Date(Date.now() - 14 * DAY_MS) } } } } },
+    none: { role: 'OWNER', workspace: { planTier: { not: 'FREE' } } },
+  } });
   // Only owners can change the plan. Someone who already pays for another workspace is not asked again.
   const near = new Map(filters.nearLimit ? (await loadUpgradeReady(prisma)).map((w) => [w.id, { workspaceId: w.id, used: w.clipsUsed, limit: w.clipLimit }]) : []);
   if (filters.nearLimit) {
@@ -343,6 +348,10 @@ export function registerAdminEmailRoutes(
   deps: { logAudit: AuditFn; send?: Send; gapMs?: number },
 ) {
   const send = deps.send ?? sendTransactionalEmail;
+  app.get('/api/v1/admin/email/growth-preview', async (request, reply) => {
+    if (!await requireSuperAdmin(prisma, request, reply)) return;
+    return { success: true, data: await previewGrowthCampaigns(prisma) };
+  });
   // Resend allows a few requests a second; a short gap between emails keeps a broadcast under it.
   const gapMs = deps.gapMs ?? Number(process.env['EMAIL_BROADCAST_GAP_MS'] ?? 600);
   const testLimiter = new SharedRateLimiter(prisma, 'admin-email-test', 20, 60 * 60_000);
@@ -359,7 +368,7 @@ export function registerAdminEmailRoutes(
     const d90 = new Date(now - 90 * DAY_MS);
 
     const [lifecycle, waitlistRows, broadcastLogs, referralRows, users, journey] = await Promise.all([
-      prisma.lifecycleEmail.findMany({ where: { sentAt: { gte: d30 } }, select: { key: true, sentAt: true }, take: 200_000 }),
+      prisma.lifecycleEmail.findMany({ where: { status: 'ACCEPTED', sentAt: { gte: d30 } }, select: { key: true, sentAt: true }, take: 200_000 }),
       prisma.waitlistEntry.findMany({
         where: { OR: [{ createdAt: { gte: d30 } }, { approvedAt: { gte: d30 } }, { approvalReminderAt: { gte: d30 } }] },
         select: { createdAt: true, approvedAt: true, approvalReminderAt: true }, take: 200_000,
@@ -374,7 +383,7 @@ export function registerAdminEmailRoutes(
     ]);
 
     const lastLifecycle = async (where: Prisma.LifecycleEmailWhereInput) =>
-      (await prisma.lifecycleEmail.findFirst({ where, orderBy: { sentAt: 'desc' }, select: { sentAt: true } }))?.sentAt ?? null;
+      (await prisma.lifecycleEmail.findFirst({ where: { ...where, status: 'ACCEPTED' }, orderBy: { sentAt: 'desc' }, select: { sentAt: true } }))?.sentAt ?? null;
     const lifecycleCount = (match: (key: string) => boolean) => ({
       sent7: lifecycle.filter((r) => match(r.key) && r.sentAt >= d7).length,
       sent30: lifecycle.filter((r) => match(r.key)).length,
