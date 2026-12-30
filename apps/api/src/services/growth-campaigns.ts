@@ -7,6 +7,11 @@ const hour = 3600_000;
 const day = 24 * hour;
 const starter = SAAS_PLANS.STARTER;
 export const growthCopy = {
+  limit: {
+    headline: 'You reached your free clip limit',
+    message: `Your free clips reset on {reset}. If you need more before then, Starter includes ${starter.monthlyClipLimit} clips a month for $${starter.priceMonthlyUsd}.`,
+    label: 'See Starter',
+  },
   hd: {
     headline: 'Keep your next clips in full HD',
     message: `You used your clean HD clips this month. Starter includes ${starter.monthlyClipLimit} clips in full HD without a watermark for $${starter.priceMonthlyUsd} a month.`,
@@ -35,12 +40,12 @@ export function growthArm(userId: string): 'holdout' | 'offer' {
   return createHash('sha256').update('growth-v1:' + userId).digest().readUInt32BE(0) % 5 === 0 ? 'holdout' : 'offer';
 }
 
-export async function growthCandidate(prisma: PrismaClient, workspaceId: string, userId: string, now: Date): Promise<GrowthKind | null> {
+export async function growthCandidate(prisma: PrismaClient, workspaceId: string, userId: string, now: Date, includeClipLimit = false): Promise<GrowthKind | null> {
   const since = new Date(+now - 14 * day);
   const w = await prisma.workspace.findFirst({
     where: { id: workspaceId, planTier: 'FREE', deletionScheduledAt: null,
       members: { some: { userId, role: 'OWNER' } } },
-    select: { createdAt: true, planTier: true, periodResetAt: true, hdClipsUsed: true, analysisSecondsUsed: true,
+    select: { createdAt: true, planTier: true, periodResetAt: true, clipsUsedThisPeriod: true, monthlyClipLimit: true, hdClipsUsed: true, analysisSecondsUsed: true,
       clips: { where: { executionStatus: 'COMPLETED' }, orderBy: { completedAt: 'desc' }, take: 1, select: { completedAt: true } },
       conversionEvents: { where: { eventName: { in: ['CHECKOUT_STARTED', 'SUBSCRIPTION_ACTIVATED'] },
         createdAt: { gte: new Date(+now - day) } }, take: 1, select: { id: true } } },
@@ -53,7 +58,7 @@ export async function growthCandidate(prisma: PrismaClient, workspaceId: string,
     select: { sentAt: true }, orderBy: { sentAt: 'desc' }, take: 2,
   });
   if (recent.length >= 2 || (recent[0] && +now - +recent[0].sentAt < day)) return null;
-  const priority = usageCampaign(w, ready, now);
+  const priority = usageCampaign(w, ready, now, includeClipLimit);
   if (priority) return priority;
   const age = +now - +ready;
   if (age >= day) {
@@ -69,11 +74,12 @@ export async function growthCandidate(prisma: PrismaClient, workspaceId: string,
 }
 
 function usageCampaign(w: Parameters<typeof planFor>[0] & {
-  hdClipsUsed: number; analysisSecondsUsed: number; periodResetAt: Date;
-}, ready: Date, now: Date): GrowthKind | null {
+  clipsUsedThisPeriod: number; monthlyClipLimit: number; hdClipsUsed: number; analysisSecondsUsed: number; periodResetAt: Date;
+}, ready: Date, now: Date, includeClipLimit: boolean): GrowthKind | null {
   const plan = planFor(w, now);
   const age = +now - +ready;
   if (!isBillingPeriodExpired(w.periodResetAt, now)) {
+    if (includeClipLimit && w.monthlyClipLimit > 0 && w.clipsUsedThisPeriod >= w.monthlyClipLimit) return 'limit';
     if (plan.hdClips !== null && w.hdClipsUsed >= plan.hdClips && age >= 6 * hour) return 'hd';
     if (w.analysisSecondsUsed >= plan.monthlyAnalysisHours * 3600 && age >= hour) return 'analysis';
   }
@@ -86,7 +92,7 @@ export async function pageCampaigns(prisma: PrismaClient, owners: { workspaceId:
   const since = new Date(+now - 14 * day);
   const [workspaces, clips, recent, repeats, events] = await Promise.all([
     prisma.workspace.findMany({ where: { id: workspaceId, planTier: 'FREE', deletionScheduledAt: null },
-      select: { id: true, createdAt: true, planTier: true, periodResetAt: true, hdClipsUsed: true, analysisSecondsUsed: true } }),
+      select: { id: true, createdAt: true, planTier: true, periodResetAt: true, clipsUsedThisPeriod: true, monthlyClipLimit: true, hdClipsUsed: true, analysisSecondsUsed: true } }),
     prisma.clipJob.groupBy({ by: ['workspaceId'], where: { workspaceId, executionStatus: 'COMPLETED',
       completedAt: { gte: since } }, _max: { completedAt: true } }),
     prisma.lifecycleEmail.groupBy({ by: ['userId'], where: { userId: { in: owners.map(o => o.userId) },
@@ -111,7 +117,7 @@ export async function pageCampaigns(prisma: PrismaClient, owners: { workspaceId:
     const at = ready.get(id);
     if (!w || !at || blocked.has(id) || cooldown.has(userId)) continue;
     const age = +now - +at;
-    const kind = usageCampaign(w, at, now) ?? (age >= day && repeat.has(id) ? 'channel'
+    const kind = usageCampaign(w, at, now, true) ?? (age >= day && repeat.has(id) ? 'channel'
       : age >= 2 * hour && !watched.has(id) ? 'unwatched' : null);
     if (kind) result.set(userId, kind);
   }

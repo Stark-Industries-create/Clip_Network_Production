@@ -18,6 +18,10 @@ The 500-workspace synthetic run took 129 ms to segment the cohort and 34 ms for 
 
 ## Prepare staging
 
+Run `node scripts/check-growth-compose.mjs` to verify the production and standalone worker settings with dummy values. This renders Compose configuration without starting services. Review any existing yearly Creem IDs in the production environment before release. Compose now forwards them to the API. Leave them blank unless the corresponding product is verified. Monthly product discovery continues when monthly IDs are blank.
+
+Review existing growth flags before upgrading. Payment reminders and portrait framing default to off but explicitly configured values now take effect. Leave campaign approval empty until sending is authorized.
+
 ### Read-only Creem test verification
 
 Build the API first. Put the test store's `CREEM_API_KEY` and monthly and yearly product settings in the ignored `apps/api/.env` file. Run `node --env-file=apps/api/.env apps/api/scripts/check-creem-test.mjs` from the repository root. Shell variables take precedence over the file. The script refuses a missing or live key before making requests. It only reads active products from the test API. It checks billing interval, currency, recurring type and price, and flags missing, ambiguous or mismatched products. Unconfigured optional yearly products are reported separately. Exit zero means all six mappings passed.
@@ -60,7 +64,8 @@ For staging, replay the same consented recordings on comparable workers. Capture
 - Admin Email has a read-only audience preview. Check copy, owner counts and holdout before authorizing any sends. A workspace count can differ from a count of distinct reachable owners.
 - Test `GROWTH_BEHAVIORAL_OFFERS` on the API. Check workspace and billing interval through checkout cancellation and return. Verify paid and unauthorized users receive no offer.
 - Test `GROWTH_AUTOMATION_TRIAL` on API and workers together. Verify explicit start, one creator, new recordings only, seven-day expiry, two hours and five clips, stop, and no automatic posting or payment.
-- A nonempty `GROWTH_APPROVED_CAMPAIGNS` can trigger real mail on the next lifecycle run. Use only approved comma-separated keys from `hd,analysis,channel,unwatched`. Match the API preview configuration to the lifecycle worker. Validate public app URL, unsubscribe signing, provider and preferences. Each run allows up to ten growth send attempts.
+- The `limit` template targets Free owners at 100% of the current clip allowance, including referral credits. It shows the next UTC monthly reset and links to the Starter checkout page. It takes priority over HD and analysis offers. If it is disabled, those owners are skipped. Existing cooldowns and one assignment per owner per campaign still apply.
+- A nonempty `GROWTH_APPROVED_CAMPAIGNS` can trigger real mail on the next lifecycle run. Use only approved comma-separated keys from `limit,hd,analysis,channel,unwatched`. Match the API preview configuration to the lifecycle worker. Validate public app URL, unsubscribe signing, provider and preferences. Each run allows up to ten growth send attempts.
 - About 20% of eligible owners are withheld from growth email by stable assignment. Existing lifecycle messages and in-app offers are outside that holdout. The table groups workspaces by first accepted message or holdout in the trailing 30 days. It excludes workspaces with owners in both groups. Each workspace counts once, with activations measured within 14 days afterward. Pending workspaces stay out of both conversion denominators until day 14. Provider acceptance does not establish inbox delivery. Treat small cohorts as directional.
 - Trial usage means at least one reserved clip. Confirm actual render completion separately. Trial results count distinct subscriptions within 14 days of start for workspaces with a full observation period. A stopped preview remains in its original cohort. Preview and email results may describe the same subscribers, so do not add their totals.
 

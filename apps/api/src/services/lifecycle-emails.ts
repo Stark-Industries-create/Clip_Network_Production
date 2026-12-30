@@ -296,10 +296,15 @@ async function* growthAudience(prisma: PrismaClient, now: Date) {
   } while (page.after);
 }
 
+function campaignMessage(message: string, now: Date) {
+  const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+  return message.replace('{reset}', reset.toLocaleDateString('en-US', { dateStyle: 'long', timeZone: 'UTC' }) + ' (UTC)');
+}
+
 export async function previewGrowthCampaigns(prisma: PrismaClient, now = new Date()) {
   const enabled = approvedTemplates();
   const rows = Object.fromEntries(Object.entries(growthCopy).map(([key, copy]) => [
-    key, { key, ...copy, enabled: enabled.has(key), offer: 0, holdout: 0 },
+    key, { key, ...copy, message: campaignMessage(copy.message, now), enabled: enabled.has(key), offer: 0, holdout: 0 },
   ]));
   for await (const { kind, arm } of growthAudience(prisma, now)) rows[kind]![arm]++;
   return { rows: Object.values(rows), configured: isLiveEmailConfigured() && Boolean(unsubscribeUrl('preview')) };
@@ -473,7 +478,12 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
   const quiet = await winbackOwners(prisma, {
     createdAt: { lte: quietSince },
     sessions: { none: { createdAt: { gte: quietSince } } },
-    memberships: { some: { role: 'OWNER', workspace: { clips: { none: { createdAt: { gte: quietSince } } } } } },
+    memberships: {
+      some: { role: 'OWNER', workspace: { deletionScheduledAt: null } },
+      none: { role: 'OWNER', workspace: { clips: { some: {
+        OR: [{ createdAt: { gte: quietSince } }, { completedAt: { gte: quietSince } }],
+      } } } },
+    },
   }, now);
   for (const owner of quiet) {
     const waiting = await prisma.clipJob.count({ where: { workspaceId: owner.workspaceId, executionStatus: 'COMPLETED', approvalStatus: { in: ['AWAITING_APPROVAL', 'NEEDS_REVIEW'] } } });
@@ -486,7 +496,7 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
     let attempts = 0;
     for await (const { owner, kind, key, arm } of growthAudience(prisma, now)) {
       if (!enabled.has(kind) || !unsubscribeUrl(owner.userId)) continue;
-      if (await growthCandidate(prisma, owner.workspaceId, owner.userId, now) !== kind) continue;
+      if (await growthCandidate(prisma, owner.workspaceId, owner.userId, now, true) !== kind) continue;
       if (arm === 'holdout') {
         await prisma.lifecycleEmail.upsert({ where: { userId_key: { userId: owner.userId, key } },
           create: { userId: owner.userId, workspaceId: owner.workspaceId, key, status: 'HOLDOUT', sentAt: now }, update: {} });
@@ -495,7 +505,7 @@ export async function runLifecycleEmails(prisma: PrismaClient, now = new Date(),
       const copy = growthCopy[kind];
       const path = kind === 'unwatched' ? '/dashboard' :
         '/settings/billing?checkout=starter&workspace=' + encodeURIComponent(owner.workspaceId);
-      if (await deliver(owner, key, copy.headline, copy.message, copy.label, path)) result.nudges++;
+      if (await deliver(owner, key, copy.headline, campaignMessage(copy.message, now), copy.label, path)) result.nudges++;
       if (++attempts >= 10) break;
     }
   }

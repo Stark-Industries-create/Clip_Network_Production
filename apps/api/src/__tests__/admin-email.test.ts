@@ -144,7 +144,7 @@ describe('Admin email API', () => {
     const preview = await app.inject({ method: 'GET', url: '/api/v1/admin/email/growth-preview', headers: admin });
     expect(preview.statusCode).toBe(200);
     expect(preview.json().data.rows.map((row: { key: string }) => row.key).sort())
-      .toEqual(['analysis', 'channel', 'hd', 'unwatched']);
+      .toEqual(['analysis', 'channel', 'hd', 'limit', 'unwatched']);
     const report = await app.inject({ method: 'GET', url: '/api/v1/admin/console/growth', headers: admin });
     expect(report.statusCode).toBe(200);
     expect(report.json().data).toMatchObject({ trials: { started: 0 }, campaigns: { cohorts: [], mixed: 0 } });

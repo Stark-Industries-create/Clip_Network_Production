@@ -361,7 +361,8 @@ describe('referrals and lifecycle emails', () => {
       await prisma.clipJob.create({ data: { workspaceId: id, creatorId: id, sourceUrl: 'https://fixture.test/' + id,
         title: id, startSec: 0, endSec: 20, durationSec: 20, transcript: '', layout: 'AUTO', captionStyle: '',
         assScript: '', compliancePassed: true, complianceScore: 100, complianceReportJson: '{}',
-        executionStatus: 'COMPLETED', completedAt: new Date(+now - 3 * HOUR) } });
+        // An older job just finished. Its owner is active even after the job creation leaves the win-back window.
+        executionStatus: 'COMPLETED', createdAt: new Date(+now - 13 * DAY), completedAt: new Date(+now - 3 * HOUR) } });
     }
     const send = vi.fn(async (..._args: SendArgs) => ({ delivered: true }));
     const recipients = () => send.mock.calls.map(([mail]) => mail.to).filter(email => email.endsWith('@campaign.test'));
@@ -373,6 +374,25 @@ describe('referrals and lifecycle emails', () => {
     expect(recipients()).toEqual(['offer@campaign.test']);
     const claims = await prisma.lifecycleEmail.findMany({ where: { userId: { in: ids }, key: 'growth-v1:unwatched' } });
     expect(claims.map(row => row.status).sort()).toEqual(['ACCEPTED', 'HOLDOUT']);
+
+    const later = new Date(+now + 2 * DAY);
+    await prisma.workspace.updateMany({ where: { id: { in: ids } },
+      data: { periodResetAt: now, clipsUsedThisPeriod: 100, monthlyClipLimit: 100 } });
+    const preview = (await previewGrowthCampaigns(prisma, later)).rows.find(row => row.key === 'limit');
+    expect(preview).toMatchObject({ enabled: false, offer: 1, holdout: 1, message: expect.stringContaining('April 1, 2027') });
+    const offer = ids.find(id => growthArm(id) === 'offer')!;
+    expect(await growthCandidate(prisma, offer, offer, later)).not.toBe('limit');
+    await prisma.workspace.update({ where: { id: offer }, data: { monthlyClipLimit: 120 } });
+    expect(await growthCandidate(prisma, offer, offer, later, true)).not.toBe('limit');
+    await prisma.workspace.update({ where: { id: offer }, data: { monthlyClipLimit: 100 } });
+    vi.stubEnv('GROWTH_APPROVED_CAMPAIGNS', 'limit');
+    send.mockClear();
+    await runLifecycleEmails(prisma, later, send as never);
+    await runLifecycleEmails(prisma, later, send as never);
+    expect(recipients()).toEqual(['offer@campaign.test']);
+    expect(send.mock.calls.find(([m]) => m.to === 'offer@campaign.test')?.[0]).toMatchObject({
+      message: preview!.message, actionUrl: expect.stringContaining('/settings/billing?checkout=starter'),
+    });
   });
 
   it('accepts fixed counters only from the internal writer and preserves checkout links', async () => {
