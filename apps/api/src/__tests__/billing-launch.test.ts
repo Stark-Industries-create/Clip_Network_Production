@@ -288,6 +288,39 @@ describe('Creem billing', () => {
       .toMatchObject({ status: 'REFUNDED', amountCents: 1500 });
   });
 
+  it.each(['refund.created', 'dispute.created'])('records %s for a previous subscription without cancelling its replacement', async (type) => {
+    const current = 'sub_new_' + type;
+    await delivered('pay_' + type, 'subscription.paid', paid('txn_' + type, current));
+    const before = calls.length;
+    const old = refundData('old_' + type, 'tran_old', 'sub_old', 9900);
+    const result = await delivered('event_' + type, type, { ...old, amount: 9900, currency: 'USD' });
+    expect(result).toMatchObject({ refunded: true, downgraded: false });
+    expect(await workspace()).toMatchObject({ planTier: 'PRO', billingSubscriptionId: current, subscriptionStatus: 'ACTIVE' });
+    expect(calls.slice(before).some(call => call.path.endsWith('/cancel'))).toBe(false);
+  });
+
+  it('does not assume a partial refund is full when the transaction amount is omitted', async () => {
+    await delivered('pay_sparse', 'subscription.paid', paid('tran_sparse', 'sub_sparse'));
+    const refund = refundData('ref_sparse', 'tran_sparse', 'sub_sparse', 1500);
+    const result = await delivered('evt_sparse', 'refund.created', { ...refund, transaction: { id: 'tran_sparse' } });
+    expect(result).toMatchObject({ refunded: true, downgraded: false });
+    expect(await workspace()).toMatchObject({ planTier: 'PRO', billingSubscriptionId: 'sub_sparse' });
+  });
+
+  it('requires a known amount in the same currency and can recover it from the paid invoice', async () => {
+    await delivered('pay_lookup', 'subscription.paid', paid('tran_lookup', 'sub_lookup'));
+    const refund = refundData('ref_lookup', 'tran_lookup', 'sub_lookup', 9900);
+    for (const [id, transaction] of [
+      ['unknown', { id: 'tran_unknown' }],
+      ['currency', { id: 'tran_lookup', amount_paid: 9900, currency: 'EUR' }],
+    ] as const) {
+      expect(await delivered(id, 'refund.created', { ...refund, id, transaction })).toMatchObject({ downgraded: false });
+    }
+    expect(await delivered('evt_lookup', 'refund.created', { ...refund, transaction: { id: 'tran_lookup' } }))
+      .toMatchObject({ downgraded: true });
+    expect(calls.at(-1)?.path).toBe('/subscriptions/sub_lookup/cancel');
+  });
+
   it('moves a fully refunded workspace to Free and cancels its Creem subscription, once', async () => {
     await delivered('evt_pay_refund', 'subscription.paid', paid('tran_refund', 'sub_refund'));
     expect(await workspace()).toMatchObject({ planTier: 'PRO', billingSubscriptionId: 'sub_refund' });

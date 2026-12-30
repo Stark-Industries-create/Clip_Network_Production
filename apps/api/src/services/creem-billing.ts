@@ -330,10 +330,22 @@ async function applyReturnedMoney(prisma: PrismaClient, event: CreemEvent, deps:
   });
   if (!workspace) return { ignored: 'no workspace' };
   const returned = creemAmountCents(dispute ? money.amount : money.refund_amount);
-  // refund_amount and the transaction's amount_paid are in the same currency.
-  const full = dispute || (returned >= creemAmountCents(money.transaction?.amount_paid ?? money.transaction?.amount)
-    && !(await settlesPlanChange(prisma, workspace.id, at)));
   const subscriptionId = workspace.billingSubscriptionId;
+  const affected = idOf(money.subscription);
+  // A late refund or dispute still belongs in the ledger, but cannot end a replacement subscription.
+  const current = !affected || affected === subscriptionId;
+  const transaction = money.transaction;
+  const original = transaction?.amount_paid ?? transaction?.amount;
+  const invoice = !dispute && original == null && transaction?.id
+    ? await prisma.subscriptionInvoice.findFirst({
+      where: { workspaceId: workspace.id, externalEventId: 'paid:' + transaction.id, status: 'PAID', providerMode: 'CREEM' },
+      select: { amountCents: true, currency: true },
+    }) : null;
+  const paid = creemAmountCents(original ?? invoice?.amountCents);
+  const currency = transaction?.currency ?? invoice?.currency;
+  const sameCurrency = !currency || !money.refund_currency || currency.toUpperCase() === money.refund_currency.toUpperCase();
+  const full = current && (dispute || (paid > 0 && returned >= paid && sameCurrency
+    && !(await settlesPlanChange(prisma, workspace.id, at))));
   const downgraded = await prisma.$transaction(async (tx) => {
     await tx.subscriptionInvoice.create({ data: {
       workspaceId: workspace.id, externalEventId, planTier: workspace.planTier, amountCents: returned,
@@ -341,7 +353,7 @@ async function applyReturnedMoney(prisma: PrismaClient, event: CreemEvent, deps:
     } });
     if (!full || workspace.planTier === 'FREE') return false;
     const changed = await tx.workspace.updateMany({
-      where: { id: workspace.id, ...notOlder(at) },
+      where: { id: workspace.id, billingSubscriptionId: subscriptionId, ...notOlder(at) },
       data: { planTier: 'FREE', monthlyClipLimit: SAAS_PLANS.FREE.monthlyClipLimit + workspace.bonusClips, subscriptionStatus: 'CANCELLED', billingSubscriptionId: null, billingEventAt: at },
     });
     return changed.count > 0;
