@@ -88,15 +88,18 @@ export function PlanPicker() {
     return () => { live = false; };
   }, [open, token, invite, workspace?.id]);
 
+  const openedAt = useRef(0);
   const seen = useRef<PickerRequest | null>(null);
   function track(event: 'SHOWN' | 'CLICKED' | 'DISMISSED' | 'OPEN_FAILED') {
     if (invite || !token || !request) return;
+    const timing = workspace?.planTier === 'FREE' ? { origin: 'picker', elapsedMs: Math.max(0, Date.now() - openedAt.current) } : {};
     const placement = request.reason ? 'limit' : request.title ? 'watch' : 'plans';
-    void apiRequest('/api/v1/billing/offer-event', { method: 'POST', token, body: { event, placement } }).catch(() => {});
+    void apiRequest('/api/v1/billing/offer-event', { method: 'POST', token, body: { event, placement, ...timing } }).catch(() => {});
   }
   useEffect(() => {
     if (!open || !request || seen.current === request) return;
     seen.current = request;
+    openedAt.current = Date.now();
     track('SHOWN');
   }, [open, request]);
   const close = () => { if (!starting) { track('DISMISSED'); setRequest(null); } };

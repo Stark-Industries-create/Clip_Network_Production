@@ -76,6 +76,7 @@ export default function RegisterPage() {
         email,
         password,
         termsAccepted,
+        ...(process.env['NEXT_PUBLIC_NEW_FREE_HD'] === 'true' ? { freePolicy: 'one-hd-v1' } : {}),
       },
     });
     // On success the button stays busy until the next page opens, so the sign-up cannot be sent twice.
@@ -169,6 +170,8 @@ export default function RegisterPage() {
                 </ul>
               </div>
 
+              {process.env['NEXT_PUBLIC_NEW_FREE_HD'] === 'true' &&
+                <p className="text-sm text-muted-foreground">This Free signup includes one clean HD clip each month. Other clips use standard quality with a watermark.</p>}
               <TermsCheckbox checked={termsAccepted} onChange={setTermsAccepted} />
 
               <Button type="submit" className="h-11 w-full" pending={busy}>

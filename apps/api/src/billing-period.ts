@@ -90,7 +90,21 @@ export async function effectivePlan(
 ): Promise<EffectivePlan> {
   if (!workspace) return { plan: SAAS_PLANS.FREE, restricted: false };
   const pastDueSince = workspace.subscriptionStatus === 'PAST_DUE' ? await findPastDueSince(prisma, workspace.id) : null;
-  return effectivePlanFor(workspace, pastDueSince, now);
+  const current = effectivePlanFor(workspace, pastDueSince, now);
+  if (process.env['GROWTH_NEW_FREE_HD'] !== 'true' || workspace.planTier !== 'FREE' ||
+      workspace.subscriptionStatus !== 'ACTIVE' || current.plan !== SAAS_PLANS.FREE) return current;
+  const treatment = await prisma.conversionEvent.findFirst({ where: {
+    id: 'hd-v1-' + workspace.id, eventName: 'FREE_HD_ENROLLED', workspaceId: workspace.id,
+    workspace: { planTier: 'FREE', billingSubscriptionId: null, billingCustomerId: null, billingEventAt: null,
+      deletionScheduledAt: null, invoices: { none: {} }, members: {
+        some: { role: 'OWNER' },
+        none: { role: 'OWNER', user: { NOT: { status: 'ACTIVE', systemRole: 'USER', deletionScheduledAt: null,
+          memberships: { every: { workspace: { planTier: 'FREE', subscriptionStatus: 'ACTIVE',
+            billingSubscriptionId: null, billingCustomerId: null, billingEventAt: null,
+            deletionScheduledAt: null, invoices: { none: {} } } } } } } },
+      } },
+  }, select: { id: true } }).catch(() => null);
+  return treatment ? { ...current, plan: { ...current.plan, hdClips: 1 } } : current;
 }
 
 /** The error for a reached cap: the overdue notice when Free limits are in force, otherwise the plan's own message. */

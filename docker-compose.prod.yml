@@ -88,7 +88,12 @@ services:
     environment:
       NODE_ENV: production
       PORT: 4100
+      GROWTH_NEW_FREE_HD: ${GROWTH_NEW_FREE_HD:-false}
       GROWTH_AUTOMATION_TRIAL: ${GROWTH_AUTOMATION_TRIAL:-false}
+      GROWTH_PILOT_PERCENT: ${GROWTH_PILOT_PERCENT:-0}
+      GROWTH_TRIAL_PILOT: ${GROWTH_TRIAL_PILOT:-false}
+      GROWTH_CONTEXTUAL_OFFERS: ${GROWTH_CONTEXTUAL_OFFERS:-false}
+      GROWTH_FREE_RECOVERY: ${GROWTH_FREE_RECOVERY:-false}
       GROWTH_BEHAVIORAL_OFFERS: ${GROWTH_BEHAVIORAL_OFFERS:-false}
       GROWTH_COUNTER_SECRET: ${GROWTH_COUNTER_SECRET:-}
       GROWTH_APPROVED_CAMPAIGNS: ${GROWTH_APPROVED_CAMPAIGNS:-}
@@ -291,6 +296,7 @@ services:
       TRANSCRIPTION_API_KEY: ${TRANSCRIPTION_API_KEY:-}
       TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL:-whisper-large-v3-turbo}
       FREE_TRANSCRIPTION_HOURS: ${FREE_TRANSCRIPTION_HOURS:-250}
+      GROWTH_NEW_FREE_HD: ${GROWTH_NEW_FREE_HD:-false}
       GROWTH_AUTOMATION_TRIAL: ${GROWTH_AUTOMATION_TRIAL:-false}
       PIPELINE_PARALLEL_OUTPUTS: ${PIPELINE_PARALLEL_OUTPUTS:-false}
       PIPELINE_DUAL_ENCODING: ${PIPELINE_DUAL_ENCODING:-false}
@@ -437,6 +443,7 @@ services:
       dockerfile: Dockerfile.web
       args:
         # nginx serves the API under /api on the app's own domain.
+        NEXT_PUBLIC_NEW_FREE_HD: ${GROWTH_NEW_FREE_HD:-false}
         NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-${PUBLIC_APP_URL}}
         # Public pages on the site domain, the app on its own (apps/web/src/lib/hosts.ts). Same value: one host.
         NEXT_PUBLIC_SITE_URL: ${PUBLIC_SITE_URL:-${PUBLIC_APP_URL}}

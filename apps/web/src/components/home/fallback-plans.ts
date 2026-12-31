@@ -22,3 +22,15 @@ export const FALLBACK_PLANS: PlanDef[] = Object.values(SAAS_PLANS).map((p) => ({
   features: [...p.features],
   highlighted: p.highlighted,
 }));
+
+/** Display only. Account limits always come from the server, never from the signup switch. */
+export function displayedPlans(plans: PlanDef[], workspace: { planTier: string; hdClips?: { limit: number | null } | null } | null | undefined,
+  signupPilot = process.env['NEXT_PUBLIC_NEW_FREE_HD'] === 'true') {
+  const limit = workspace ? (workspace.planTier === 'FREE' ? workspace.hdClips?.limit : undefined) : signupPilot ? 1 : undefined;
+  if (limit !== 1) return plans;
+  return plans.map(plan => plan.id !== 'FREE' ? plan : {
+    ...plan, hdClips: 1,
+    features: plan.features.map(line => line === '3 clips a month in full HD, no watermark'
+      ? '1 clip a month in full HD, no watermark' : line),
+  });
+}

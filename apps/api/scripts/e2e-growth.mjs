@@ -42,29 +42,67 @@ try {
   const trialPath = 'billing/automation-trial';
   const start = { action: 'start', creatorId };
   await request(trialPath, start, 403);
-  await db.clipJob.create({ data: { workspaceId, creatorId, sourceUrl: 'https://fixture.test/' + id, title: 'Local clip',
+  const pilot = process.env.GROWTH_TRIAL_PILOT === 'true';
+  const pilots = 'admin/console/pilots';
+  const pause = { name: 'FREE_RECOVERY', paused: true };
+  await request(pilots, pause, 403);
+  const fixture = await db.clipJob.create({ data: { workspaceId, creatorId, outputMp4Path: 'fixture.hd.mp4', sourceUrl: 'https://fixture.test/' + id, title: 'Local clip',
     startSec: 0, endSec: 30, durationSec: 30, transcript: '', layout: 'AUTO', captionStyle: '', assScript: '',
     compliancePassed: true, complianceScore: 100, complianceReportJson: '{}', executionStatus: 'COMPLETED',
     approvalStatus: 'AWAITING_APPROVAL', completedAt: new Date(Date.now() - 86400000) } });
   assert.equal((await request('workspace/highlights?since=' + (Date.now() - 4 * 86400000))).waiting, 1);
   assert.equal((await request('workspace/highlights?since=' + (Date.now() - 2 * 86400000))).waiting, 0);
   assert.equal((await request('workspace/highlights')).downloaded, false);
+  if (pilot) {
+    const card = await request('billing/offer');
+    assert.equal(card.kind, 'recover');
+    assert.equal(card.href, '/clips/' + fixture.id);
+    const impression = randomUUID();
+    const event = { event: 'SHOWN', placement: 'recover', origin: 'home', impression, subject: card.subject };
+    await Promise.all([request('billing/offer-event', event), request('billing/offer-event', event)]);
+    assert.equal(await db.conversionEvent.count({ where: { workspaceId, eventName: 'RECOVERY_SHOWN' } }), 1);
+    await request('billing/offer-event', { ...event, event: 'DISMISSED' });
+    await request('billing/offer-feedback', { impression, reason: 'price' }, 409);
+    assert.equal(await request('billing/offer'), null);
+    await request(trialPath, start, 403);
+    await request('clips/' + fixture.id + '/events', { kind: 'DOWNLOADED' });
+  }
   await db.workspace.update({ where: { id: workspaceId }, data: { hdClipsUsed: 3 } });
   const offer = () => request('billing/offer');
   assert.equal((await offer()).kind, 'trial');
   await request(trialPath, start);
-  await request(trialPath, start, 409);
+  await request(trialPath, start, pilot ? 403 : 409);
   assert.equal((await offer()).kind, 'trial-active');
   await db.automationTrial.update({ where: { workspaceId }, data: { clipsUsed: 5 } });
   assert.equal((await offer()).kind, 'trial-ended');
   await request('billing/offer-event', { event: 'CLICKED', placement: 'trial-ended' });
   await request(trialPath, { action: 'stop' });
   assert.equal((await offer()).kind, 'hd');
+  if (pilot) {
+    const impression = randomUUID();
+    const feedback = { impression, reason: 'price' };
+    await request('billing/offer-feedback', feedback, 409);
+    await request('billing/offer-event', { event: 'DISMISSED', placement: 'hd', origin: 'home', impression });
+    await request('billing/offer-feedback', { impression, reason: 'other' }, 400);
+    await request('billing/offer-feedback', feedback);
+    await request('billing/offer-feedback', feedback);
+    assert.equal(await db.conversionEvent.count({ where: { workspaceId, eventName: 'UPGRADE_FEEDBACK' } }), 1);
+  }
   await db.user.update({ where: { id: account.user.id }, data: { systemRole: 'SUPER_ADMIN' } });
   token = undefined;
   token = (await request('auth/login', { email: id + '@fixture.test', password: 'LocalFixture123!' })).token;
   assert(token);
   const before = await db.lifecycleEmail.count();
+  await request(pilots, { name: 'STARTER_PREVIEW', paused: false }, 400);
+  await request(pilots, { name: 'NEW_FREE_HD', paused: false }, 400);
+  assert.equal((await request(pilots)).length, 2);
+  await request(pilots, pause, pilot ? 200 : 409);
+  if (pilot) {
+    assert.equal((await request(pilots))[0].paused, true);
+    await request(pilots, { ...pause, paused: false });
+    assert.equal((await request(pilots))[0].paused, false);
+    assert.equal(await db.auditLog.count({ where: { entityType: 'GrowthPilot' } }), 2);
+  }
   const report = await request(preview);
   assert(report.rows.every(row => !row.enabled));
   const hd = report.rows.find(row => row.key === 'hd');

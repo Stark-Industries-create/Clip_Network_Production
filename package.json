@@ -24,6 +24,7 @@
       "postcss": "^8.5.33",
       "effect": "^3.22.5",
       "mysql2": "^3.25.0",
+      "@remotion/renderer>ws": "8.23.4",
       "@remotion/studio>semver": "7.8.6"
     }
   }

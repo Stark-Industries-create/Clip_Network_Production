@@ -25,6 +25,10 @@ services:
       DATABASE_URL: postgresql://postgres:temporary@cn-growth-pg:5432/growth
       RESEND_API_KEY: ""
       GROWTH_APPROVED_CAMPAIGNS: ""
+      GROWTH_TRIAL_PILOT: ${TEST_GROWTH_PILOT:-false}
+      GROWTH_FREE_RECOVERY: ${TEST_GROWTH_PILOT:-false}
+      GROWTH_CONTEXTUAL_OFFERS: ${TEST_GROWTH_PILOT:-false}
+      GROWTH_PILOT_PERCENT: "100"
       GROWTH_BEHAVIORAL_OFFERS: "true"
       GROWTH_AUTOMATION_TRIAL: "true"
       PUBLIC_APP_URL: http://127.0.0.1:13100

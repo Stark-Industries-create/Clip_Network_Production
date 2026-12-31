@@ -539,6 +539,37 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, prisma: PrismaC
 
   // -----------------------------------------------------------------------------------------------------------
   // Analytics: daily series and breakdowns for revenue and usage.
+  app.get('/api/v1/admin/console/pilots', async (request, reply) => {
+    if (!await requireSuperAdmin(prisma, request, reply)) return;
+    const { controls, approved, pauseKey } = await import('./services/owner-growth.js');
+    const rows = await prisma.platformSetting.findMany({ where: { key: { in: controls.map(pauseKey) } }, select: { key: true } });
+    return { success: true, data: controls.map(name => ({ name, approved: approved(name),
+      percent: approved(name) ? Number(process.env['GROWTH_PILOT_PERCENT']) : 0,
+      paused: rows.some(row => row.key === pauseKey(name)) })) };
+  });
+
+  app.post('/api/v1/admin/console/pilots', async (request, reply) => {
+    const ctx = await requireSuperAdmin(prisma, request, reply);
+    if (!ctx) return;
+    const { controls, approved, pauseKey } = await import('./services/owner-growth.js');
+    const body = request.body as { name?: unknown; paused?: unknown } | null;
+    const name = controls.find(item => item === body?.name);
+    if (!name || typeof body?.paused !== 'boolean')
+      return reply.status(400).send({ success: false, error: 'Invalid experiment.' });
+    if (!approved(name)) return reply.status(409).send({ success: false, error: 'Disabled by server configuration.' });
+    const key = pauseKey(name);
+    const { encryptSecret } = await import('@clip-network/shared/crypto');
+    const paused = body.paused;
+    await prisma.$transaction(async tx => {
+      if (paused) await tx.platformSetting.upsert({ where: { key }, update: { updatedById: ctx.userId },
+        create: { key, encryptedValue: encryptSecret('paused'), updatedById: ctx.userId } });
+      else await tx.platformSetting.deleteMany({ where: { key } });
+      await tx.auditLog.create({ data: { userId: ctx.userId, entityType: 'GrowthPilot', entityId: name,
+        action: paused ? 'GROWTH_PAUSED' : 'GROWTH_RESUMED', details: JSON.stringify({ paused }) } });
+    });
+    return { success: true };
+  });
+
   app.get('/api/v1/admin/console/growth', async (request, reply) => {
     if (!await requireSuperAdmin(prisma, request, reply)) return;
     const [growth, history, budget, campaigns, costs, trials, baseline] = await Promise.all([

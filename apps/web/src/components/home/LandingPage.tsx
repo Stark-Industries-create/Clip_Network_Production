@@ -9,7 +9,7 @@ import { ClipReel } from '@/components/home/ClipReel';
 import { CutStrip } from '@/components/home/CutStrip';
 import { LookBrowser } from '@/components/home/LookBrowser';
 import { LOOK_COUNT } from '@/components/home/looks';
-import { FALLBACK_PLANS } from '@/components/home/fallback-plans';
+import { displayedPlans, FALLBACK_PLANS } from '@/components/home/fallback-plans';
 import { PasteBox } from '@/components/home/PasteBox';
 import { PlanCards } from '@/components/home/PlanCards';
 import { SignalFlow } from '@/components/home/SignalFlow';
@@ -71,8 +71,8 @@ const BAND = 'mx-auto max-w-[1200px] px-4 py-16 sm:px-6 lg:py-24';
  * does it work and look, is it for me and am I in control, what does it cost. One action throughout: paste a link.
  */
 export default function LandingPage() {
-  const { plans } = useAuth();
-  const shownPlans = plans.length ? plans : FALLBACK_PLANS;
+  const { plans, workspace } = useAuth();
+  const shownPlans = displayedPlans(plans.length ? plans : FALLBACK_PLANS, workspace);
 
   return (
     <div className="min-h-screen bg-background text-foreground">

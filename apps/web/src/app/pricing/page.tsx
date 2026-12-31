@@ -11,7 +11,7 @@ import { useAuth } from '@/components/providers/AuthProvider';
 import { type PlanDef } from '@/lib/saas-types';
 import { ClosingBand, FaqList, PageHero, SectionHead } from '@/components/layout/PublicSections';
 import { appHref } from '@/lib/hosts';
-import { FALLBACK_PLANS } from '@/components/home/fallback-plans';
+import { displayedPlans, FALLBACK_PLANS } from '@/components/home/fallback-plans';
 import { clipsAtOnceFor, creditComparisonLine, recordingHoursFor, streamHoursFor } from '@/components/home/plan-hours';
 import { PlanCards } from '@/components/home/PlanCards';
 import { Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from '@/components/ui/table';
@@ -36,7 +36,7 @@ const COMPARED: { name: string; value: (plan: PlanDef) => React.ReactNode }[] = 
   { name: 'Clips made at a time', value: (p) => clipsAtOnceFor(p.id) },
   { name: 'API keys', value: (p) => p.apiKeysAllowed },
   { name: 'Editing styles', value: (p) => p.editingStyles?.length ?? 'All, and your own' },
-  { name: 'No watermark', value: (p) => (p.hdClips == null ? included() : `On the ${p.hdClips} HD clips`) },
+  { name: 'No watermark', value: (p) => (p.hdClips == null ? included() : p.hdClips === 1 ? 'On the HD clip' : `On the ${p.hdClips} HD clips`) },
   { name: 'Brand checks and approval', value: included },
 ];
 
@@ -45,7 +45,7 @@ export default function PricingPage() {
   const { plans: livePlans, user, workspace, token } = useAuth();
   // The plans the code defines show from the first paint (and if the live list cannot load), so the grid never
   // starts empty and jumps in.
-  const plans = livePlans.length ? livePlans : FALLBACK_PLANS;
+  const plans = displayedPlans(livePlans.length ? livePlans : FALLBACK_PLANS, workspace);
   const [busyPlan, setBusyPlan] = useState<string | null>(null);
 
   async function handleSelectPlan(plan: PlanDef) {

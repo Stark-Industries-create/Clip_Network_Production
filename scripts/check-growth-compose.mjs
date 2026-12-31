@@ -32,7 +32,19 @@ for (const enabled of [false, true]) {
   }
   const services = name => JSON.parse(execFileSync('docker', ['compose', '-f', 'docker-compose.' + name + '.yml',
     '--profile', '*', 'config', '--format', 'json'], { cwd: root, env, encoding: 'utf8' })).services;
+  // Even accidental host settings must not expose sandbox discounts in production.
+  env.GROWTH_STARTER_PREVIEW = 'true';
+  env.GROWTH_TEST_MONTH_CODE = env.GROWTH_TEST_YEAR_CODE = 'fixture';
   const prod = services('prod');
+  for (const name of ['api','worker','worker-render','worker-jobs','worker-gpu','web']) {
+    for (const key of ['GROWTH_STARTER_PREVIEW','GROWTH_TEST_MONTH_CODE','GROWTH_TEST_YEAR_CODE'])
+      assert.equal(prod[name].environment[key], undefined, name + '.' + key);
+    assert.notEqual(prod[name].environment.GROWTH_NEW_FREE_HD, 'true');
+  }
+  for (const flag of ['GROWTH_FREE_RECOVERY','GROWTH_CONTEXTUAL_OFFERS','GROWTH_TRIAL_PILOT','GROWTH_NEW_FREE_HD'])
+    assert.equal(prod.api.environment[flag], 'false', flag);
+  assert.equal(prod.api.environment.GROWTH_PILOT_PERCENT, '0');
+  assert.equal(prod.web.build.args.NEXT_PUBLIC_NEW_FREE_HD, 'false');
   const standalone = services('worker').worker.environment;
   for (const worker of [standalone, ...['worker','worker-render','worker-jobs','worker-gpu'].map(k => prod[k].environment)]) {
     for (const key of flags) assert.equal(worker[key], toggle, key);

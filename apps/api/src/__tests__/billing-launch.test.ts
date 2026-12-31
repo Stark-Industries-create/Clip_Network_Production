@@ -132,12 +132,119 @@ describe('Creem billing', () => {
     rmSync(DB_PATH, { force: true });
   });
 
+  it('isolates recovery and HD treatment from legacy and paid workspaces', async () => {
+    const { ownerAction, eligibleOwner } = await import('../services/owner-growth.js');
+    const { hdStanding } = await import('../services/hd-clips.js');
+    const flags = ['GROWTH_PILOT_PERCENT','GROWTH_FREE_RECOVERY','GROWTH_NEW_FREE_HD'];
+    try {
+      for (const key of flags) vi.stubEnv(key, key.endsWith('PERCENT') ? '100' : 'true');
+      expect(await eligibleOwner(prisma, workspaceId, userId)).toBe(true);
+      expect((await hdStanding(prisma, workspaceId)).limit).toBe(3);
+      const registration = await app.inject({ method: 'POST', url: '/api/v1/auth/register', remoteAddress: '127.0.4.8',
+        payload: { name:'Pilot Owner', email:'pilot@billing.test', password:'Password123', termsAccepted:true,
+          workspaceName:'Pilot Test', freePolicy:'one-hd-v1' } });
+      expect(registration.statusCode).toBe(201);
+      const id = registration.json().data.workspace.id;
+      expect((await hdStanding(prisma, id)).limit).toBe(1);
+      vi.stubEnv('GROWTH_NEW_FREE_HD','false');
+      expect((await hdStanding(prisma, id)).limit).toBe(3);
+      vi.stubEnv('GROWTH_NEW_FREE_HD','true');
+      await prisma.workspace.update({ where:{ id }, data:{ billingCustomerId:'cust_previous' } });
+      expect((await hdStanding(prisma, id)).limit).toBe(3);
+      await prisma.workspace.update({ where:{ id }, data:{ billingCustomerId:null } });
+      expect(await ownerAction(prisma, id, registration.json().data.user.id)).toBeNull();
+      await prisma.workspace.update({ where:{ id }, data:{ planTier:'STARTER', billingSubscriptionId:'sub_testpilot' } });
+      expect((await hdStanding(prisma, id)).limit).toBeNull();
+      expect(await eligibleOwner(prisma, id, registration.json().data.user.id)).toBe(false);
+      await prisma.workspace.update({ where:{ id }, data:{ planTier:'FREE', billingSubscriptionId:null, billingEventAt:new Date() } });
+      expect((await hdStanding(prisma, id)).limit).toBe(3);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(['month','year'])('binds a %s test promotion to a verified Free owner, once, without granting paid access', async interval => {
+    vi.stubEnv('GROWTH_PILOT_PERCENT','100');
+    vi.stubEnv('GROWTH_STARTER_PREVIEW','true');
+    vi.stubEnv('GROWTH_TEST_MONTH_CODE','FIXTURE');
+    vi.stubEnv('GROWTH_PROMO_INTERVAL',interval);
+    vi.stubEnv('GROWTH_TEST_YEAR_CODE','YEARFIXTURE');
+    vi.stubEnv('CREEM_PRODUCT_STARTER_YEARLY','prod_starterannual');
+    try {
+      const reg = await app.inject({ method:'POST', url:'/api/v1/auth/register', remoteAddress:'127.0.6.23',
+        payload:{ name:'Fixture', email:'starter'+interval+'@billing.test', password:'Password123', workspaceName:'Starter test', termsAccepted:true } });
+      const {workspace: team, user, token} = reg.json().data;
+      const headers = {authorization:'Bearer ' + token};
+      const submit = (interval: string) => app.inject({method:'POST',url:'/api/v1/billing/starter-preview',headers,payload:{interval}});
+      const creator = await prisma.creatorAccount.create({data:{workspaceId:team.id, handle:'starter'+interval,displayName:'Starter',
+        platform:'TWITCH',channelUrl:'https://fixture.test/channel'}});
+      await prisma.clipJob.create({data:{workspaceId:team.id,creatorId:creator.id,title:'Test',sourceUrl:'https://fixture.test/source',
+        outputMp4Path:'fixture.hd.mp4', startSec:0,endSec:30,durationSec:30,transcript:'',layout:'AUTO',captionStyle:'',assScript:'',
+        compliancePassed:true,complianceScore:100,complianceReportJson:'{}',executionStatus:'COMPLETED',
+        completedAt:new Date(Date.now()-86400000)}});
+      await prisma.workspace.update({where:{id:team.id},data:{hdClipsUsed:3}});
+      expect((await submit(interval)).statusCode).toBe(409);
+      await prisma.user.update({where:{id:user.id},data:{emailVerifiedAt:new Date()}});
+      expect((await submit(interval)).statusCode).toBe(409);
+      await prisma.conversionEvent.create({ data: { workspaceId:team.id, eventName:'UPGRADE_OFFER_SHOWN',
+        createdAt:new Date(Date.now()-2*86400000) } });
+      expect((await submit(interval === 'month' ? 'year' : 'month')).statusCode).toBe(409);
+      const results = await Promise.all([submit(interval),submit(interval)]);
+      expect(results.map(r=>r.statusCode).sort()).toEqual([200,409]);
+      expect(calls.filter(c=>c.path==='/checkouts')).toMatchObject([{body:{product_id:interval === 'month' ? 'prod_starter' : 'prod_starterannual',discount_code:interval === 'month' ? 'FIXTURE' : 'YEARFIXTURE'}}]);
+      expect((await prisma.workspace.findUniqueOrThrow({where:{id:team.id}})).planTier).toBe('FREE');
+    } finally { calls.length = 0; vi.unstubAllEnvs(); }
+  });
+
+  it.each([
+    ['month', 'prod_starter', 2900, 1500, 2900],
+    ['year', 'prod_starterannual', 29000, 18000, 18000],
+  ] as const)('keeps Starter rights and actual %s invoice amounts on renewal and replay', async (interval, product, list, first, next) => {
+    const { handleCreemEvent } = await import('../services/creem-billing.js');
+    const team = await prisma.workspace.create({ data: { name: 'Promo test', slug: 'promo-' + interval } });
+    const sendEmail = vi.fn();
+    vi.stubEnv('CREEM_PRODUCT_STARTER_YEARLY', 'prod_starterannual');
+    try {
+      for (const [index, amount] of [first, next].entries()) {
+        const at = new Date(Date.now() + index * (interval === 'year' ? 365 : 30) * 86400000);
+        const id = 'fixture_' + interval + index;
+        const payload = { id, eventType: 'subscription.paid', created_at: +at, object: {
+          ...subscriptionData('sub_' + interval, product, 'active', at),
+          metadata: {workspaceId: team.id, planTier: 'STARTER'}, customer: null,
+          product: {...productObject(product), price: list, billing_period: interval === 'year' ? 'every-year' : 'every-month'},
+          last_transaction: {id:'txn_' + id, amount:list, amount_paid:amount, currency:'USD', tax_country:'DE'},
+        } };
+        const raw = JSON.stringify(payload);
+        const signed = verifyCreemWebhook(Buffer.from(raw), signCreemWebhook(raw, SECRET), SECRET);
+        expect(signed).toBeTruthy();
+        const deps = {sendEmail, publicAppUrl:'https://fixture.test'};
+        await handleCreemEvent(prisma, signed!, deps);
+        await handleCreemEvent(prisma, {...signed!, id: id + '_resend'}, deps);
+        expect((await prisma.workspace.findUniqueOrThrow({where:{id:team.id}})).planTier).toBe('STARTER');
+      }
+      const rows = await prisma.subscriptionInvoice.findMany({ where:{workspaceId:team.id},orderBy:{createdAt:'asc'} });
+      expect(rows.map(row=>row.amountCents)).toEqual([first,next]);
+      expect(await prisma.conversionEvent.count({where:{workspaceId:team.id,eventName:'SUBSCRIPTION_ACTIVATED'}})).toBe(1);
+      expect((await workspace()).planTier).toBe('FREE');
+    } finally {
+      vi.unstubAllEnvs();
+      await prisma.subscriptionInvoice.deleteMany({where:{workspaceId:team.id}});
+      await prisma.conversionEvent.deleteMany({where:{workspaceId:team.id}});
+      await prisma.workspace.delete({where:{id:team.id}});
+    }
+  });
+
+  it('rejects the disabled preview without contacting Creem', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/v1/billing/starter-preview', headers: owner, payload: { interval: 'month' } });
+    expect(res.statusCode).toBe(409);
+    expect(calls).toHaveLength(0);
+  });
+
   it('opens a Creem checkout for the workspace, even before the owner has verified their email', async () => {
     expect((await prisma.user.findUniqueOrThrow({ where: { id: userId } })).emailVerifiedAt).toBeNull();
     const res = await app.inject({ method: 'POST', url: '/api/v1/billing/checkout', headers: owner, payload: { planTier: 'PRO' } });
     expect(res.statusCode).toBe(200);
     expect(res.json().data).toMatchObject({ billingMode: 'CREEM', checkoutUrl: 'https://creem.io/test/checkout/ch_1' });
     const session = calls.find((call) => call.method === 'POST' && call.path === '/checkouts')!;
+    expect(session.body).not.toHaveProperty('discount_code');
     expect(session.body).toMatchObject({ customer: { id: 'cust_1' }, product_id: 'prod_pro', units: 1,
       metadata: { workspaceId, planTier: 'PRO' } });
     expect(String(session.body?.['success_url'])).toMatch(/\/settings\/billing\?paid=1$/);

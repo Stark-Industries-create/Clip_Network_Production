@@ -216,8 +216,10 @@ export const isCreemCustomerId = (id: string | null | undefined): id is string =
  */
 export async function createCreemCheckout(params: {
   workspaceId: string; workspaceName: string; customerEmail: string; existingCustomerId?: string | null;
-  planTier: PlanTier; publicAppUrl: string; interval?: BillingInterval;
+  planTier: PlanTier; publicAppUrl: string; interval?: BillingInterval; testDiscount?: string;
 }): Promise<{ sessionId: string; customerId: string; checkoutUrl: string } | null> {
+  if (params.testDiscount !== undefined && (process.env['NODE_ENV'] === 'production' || creemEnvironment() !== 'test'
+    || params.planTier !== 'STARTER' || !params.testDiscount)) return null;
   const interval = params.interval ?? 'month';
   const productId = await getCreemProductIdForPlan(params.planTier, interval);
   if (!productId) return null;
@@ -227,6 +229,7 @@ export async function createCreemCheckout(params: {
     product_id: productId,
     units: 1,
     customer: { id: customerId },
+    ...(params.testDiscount ? { discount_code: params.testDiscount } : {}),
     success_url: `${params.publicAppUrl}/settings/billing?paid=1`,
     metadata: { workspaceId: params.workspaceId, planTier: params.planTier, interval },
   });

@@ -501,6 +501,14 @@ export function buildServer(prisma: PrismaClient, options: {
         },
       });
 
+      // Only new registrations which saw the disclosure can enter the HD pilot.
+      if (process.env['GROWTH_NEW_FREE_HD'] === 'true' &&
+          (request.body as { freePolicy?: unknown }).freePolicy === 'one-hd-v1') {
+        const { inPilot } = await import('./services/owner-growth.js');
+        if (inPilot(user.id)) await tx.conversionEvent.create({ data: {
+          id: 'hd-v1-' + workspace.id, workspaceId: workspace.id, eventName: 'FREE_HD_ENROLLED',
+        } });
+      }
       const session = await tx.session.create({
         data: {
           userId: user.id,
@@ -1183,6 +1191,39 @@ export function buildServer(prisma: PrismaClient, options: {
     return { periodStart: periodStart.toISOString(), clipsMade, clipsPosted: posts.length, views };
   }
 
+  app.post('/api/v1/billing/starter-preview', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'OWNER');
+    if (!ctx) return;
+    if (process.env['GROWTH_STARTER_PREVIEW'] !== 'true' || process.env['NODE_ENV'] === 'production')
+      return reply.status(409).send({ success: false, error: 'Test offer unavailable.' });
+    const { ownerAction } = await import('./services/owner-growth.js');
+    const offer = await ownerAction(prisma, ctx.workspaceId, ctx.userId);
+    const interval = (request.body as { interval?: unknown } | null)?.interval;
+    const unavailable = () => reply.status(409).send({ success: false, error: 'Test offer unavailable.' });
+    if (offer?.kind !== 'starter-preview' || !('interval' in offer) || interval !== offer.interval ||
+        (interval !== 'month' && interval !== 'year')) return unavailable();
+    const discount = process.env[interval === 'month' ? 'GROWTH_TEST_MONTH_CODE' : 'GROWTH_TEST_YEAR_CODE'];
+    if (!discount || !/^[a-zA-Z0-9_-]{3,64}$/.test(discount)) return unavailable();
+    const workspace = await prisma.workspace.findUniqueOrThrow({ where: { id: ctx.workspaceId } });
+    const id = 'starter-preview-v1-' + ctx.userId;
+    // Fail closed on ambiguous provider outcomes. Never retry with the full price.
+    const { eligibleOwner } = await import('./services/owner-growth.js');
+    const claim = await prisma.$transaction(async tx => {
+      if (!await eligibleOwner(tx, workspace.id, ctx.userId)) return null;
+      if (await tx.automationTrial.findFirst({ where: { workspaceId: workspace.id, stoppedAt: null,
+        expiresAt: { gt: new Date() } } })) return null;
+      return tx.conversionEvent.create({ data: { id, workspaceId: workspace.id,
+        eventName: 'STARTER_PREVIEW_RESERVED', metadataJson: JSON.stringify({ interval }) } });
+    }, { isolationLevel: 'Serializable' }).catch(() => null);
+    if (!claim) return unavailable();
+    const checkout = await createCreemCheckout({ workspaceId: workspace.id, workspaceName: workspace.name,
+      customerEmail: ctx.email, planTier: 'STARTER', interval, testDiscount: discount,
+      publicAppUrl: process.env['PUBLIC_APP_URL'] ?? 'http://localhost:3100' }).catch(() => null);
+    if (!checkout) return unavailable();
+    await trackConversion('CHECKOUT_STARTED', workspace.id, { interval, placement: 'starter-preview' });
+    return { success: true, data: { checkoutUrl: checkout.checkoutUrl } };
+  });
+
   app.post('/api/v1/billing/automation-trial', async (request, reply) => {
     const ctx = await requireAuth(prisma, request, reply, 'OWNER');
     if (!ctx) return;
@@ -1203,9 +1244,23 @@ export function buildServer(prisma: PrismaClient, options: {
     }, select: { id: true } });
     if (!eligible) return reply.status(403).send({ success: false, error: 'Choose a channel with a completed clip.' });
     const expiresAt = new Date(Date.now() + 7 * 86400_000);
-    const started = await prisma.automationTrial.createMany({ data: [{ workspaceId, creatorId, expiresAt }] })
+    const { enabled, canPilotTrial } = await import('./services/owner-growth.js');
+    const pilot = enabled('TRIAL_PILOT');
+    if (pilot && !await canPilotTrial(prisma, workspaceId, ctx.userId)) {
+      return reply.status(403).send({ success: false, error: 'Preview unavailable.' });
+    }
+    const data = [{ workspaceId, creatorId, expiresAt }];
+    const started = await (pilot ? prisma.$transaction(async tx => {
+      if (await tx.automationTrial.count() >= 20) return null;
+      const current = await tx.workspace.findFirst({ where: { id: workspaceId, planTier: 'FREE',
+        billingSubscriptionId: null, billingCustomerId: null, subscriptionStatus: 'ACTIVE', invoices: { none: {} },
+        members: { some: { role: 'OWNER', userId: ctx.userId } } } });
+      if (!current) return null;
+      await tx.conversionEvent.create({ data: { id: 'trial-v1-' + ctx.userId, workspaceId, eventName: 'TRIAL_PILOT_ENROLLED' } });
+      return tx.automationTrial.createMany({ data });
+    }, { isolationLevel: 'Serializable' }) : prisma.automationTrial.createMany({ data }))
       .catch(error => {
-        if (error?.code === 'P2002') return null;
+        if (error?.code === 'P2002' || error?.code === 'P2034') return null;
         throw error;
       });
     if (!started) return reply.status(409).send({ success: false, error: 'This workspace already used its preview.' });
@@ -1217,7 +1272,9 @@ export function buildServer(prisma: PrismaClient, options: {
     const ctx = await requireAuth(prisma, request, reply, 'ADMIN');
     if (!ctx) return;
     const none = { success: true, data: null };
-    if (!trialsEnabled() && process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
+    const { ownerAction, enabled, canPilotTrial, contextualLimit } = await import('./services/owner-growth.js');
+    const pilot = enabled('FREE_RECOVERY') || enabled('STARTER_PREVIEW');
+    if (!pilot && !trialsEnabled() && process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
     const recent = await prisma.conversionEvent.findMany({
       where: { workspaceId: ctx.workspaceId, eventName: { in: ['UPGRADE_OFFER_SHOWN', 'UPGRADE_OFFER_DISMISSED'] },
         createdAt: { gte: new Date(Date.now() - 7 * 86400_000) } },
@@ -1250,15 +1307,43 @@ export function buildServer(prisma: PrismaClient, options: {
           message: `${trial.clipsUsed} of ${trialClips} clips and ${Math.ceil(trial.secondsUsed / 60)} of ${trialSeconds / 60} minutes used. Ends ${trial.expiresAt.toISOString().slice(0, 10)} UTC. No automatic payment.`,
           label: 'Stop preview' } };
       }
-      if (channel && !trial && !suppressed) return { success: true, data: { kind: 'trial', creatorId: channel.id,
+      if (channel && !trial && !suppressed && (!enabled('TRIAL_PILOT') || await canPilotTrial(prisma, ctx.workspaceId, ctx.userId))) return { success: true, data: { kind: 'trial', creatorId: channel.id,
         headline: `Try automatic clipping for ${channel.displayName}`,
         message: 'For seven days, we’ll check new recordings and make up to five clips from two extra hours of footage. No automatic posting or payment.',
         label: 'Start free preview' } };
     }
+    if (pilot) {
+      const action = await ownerAction(prisma, ctx.workspaceId, ctx.userId).catch(() => null);
+      if (action && (action.kind === 'recover' || !suppressed)) return { success: true, data: action };
+    }
     if (suppressed || process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
+    const context = await contextualLimit(prisma, ctx.workspaceId, ctx.userId).catch(() => null);
+    if (context) return { success: true, data: { ...context, feedback: true } };
     const kind = await growthCandidate(prisma, ctx.workspaceId, ctx.userId, new Date());
     if (!kind || kind === 'unwatched') return none;
     return { success: true, data: { kind, ...growthCopy[kind] } };
+  });
+
+  app.post('/api/v1/billing/offer-feedback', async (request, reply) => {
+    const ctx = await requireAuth(prisma, request, reply, 'OWNER');
+    if (!ctx) return;
+    const { reason, impression } = (request.body ?? {}) as { reason?: string; impression?: string };
+    if (!reason || !['price','quality','occasional','features','later'].includes(reason) ||
+        typeof impression !== 'string' || !/^[a-f0-9-]{36}$/.test(impression))
+      return reply.status(400).send({ success: false, error: 'Invalid feedback.' });
+    const { eligibleOwner, running } = await import('./services/owner-growth.js');
+    if (!await running(prisma, 'CONTEXTUAL_OFFERS') || !await eligibleOwner(prisma, ctx.workspaceId, ctx.userId))
+      return reply.status(403).send({ success: false, error: 'Feedback unavailable.' });
+    const prefix = ['home', ctx.workspaceId, impression].join(':');
+    const declined = await prisma.conversionEvent.findFirst({ where: { id: prefix + ':DISMISSED',
+      workspaceId: ctx.workspaceId, eventName: 'UPGRADE_OFFER_DISMISSED',
+      createdAt: { gte: new Date(Date.now() - 3600000) } } });
+    if (!declined) return reply.status(409).send({ success: false, error: 'Feedback window closed.' });
+    await prisma.conversionEvent.upsert({ where: { id: prefix + ':FEEDBACK' }, update: {}, create: {
+      id: prefix + ':FEEDBACK', workspaceId: ctx.workspaceId, eventName: 'UPGRADE_FEEDBACK',
+      metadataJson: JSON.stringify({ reason, impression }),
+    } });
+    return { success: true };
   });
 
   app.post('/api/v1/billing/offer-event', async (request, reply) => {
@@ -1266,10 +1351,25 @@ export function buildServer(prisma: PrismaClient, options: {
     if (!ctx) return;
     const { event, placement } = (request.body ?? {}) as { event?: string; placement?: string };
     if (!event || !['SHOWN', 'CLICKED', 'DISMISSED', 'OPEN_FAILED'].includes(event) ||
-        !placement || !['limit', 'watch', 'plans', 'hd', 'channel', 'analysis', 'trial', 'trial-ended'].includes(placement)) {
+        !placement || !['limit', 'watch', 'plans', 'hd', 'channel', 'analysis', 'trial', 'trial-ended', 'recover', 'starter-preview'].includes(placement)) {
       return reply.status(400).send({ success: false, error: 'Unknown offer event.' });
     }
-    await trackConversion('UPGRADE_OFFER_' + event, ctx.workspaceId, { placement });
+    const { elapsedMs, origin } = request.body as { elapsedMs?: number; origin?: string };
+    const { subject, impression } = request.body as { subject?: unknown; impression?: unknown };
+    const details = { placement,
+      ...(placement === 'recover' && typeof subject === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(subject) ? {subject} : {}),
+      ...(typeof elapsedMs === 'number' && Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= 86400000 ? { elapsedMs } : {}),
+      ...(origin && ['picker', 'home', 'download', 'recording'].includes(origin) ? { origin } : {}) };
+    // A manually opened price comparison is not an unsolicited offer.
+    const pricing = process.env['GROWTH_CONTEXTUAL_OFFERS'] === 'true' && origin === 'picker' && placement === 'plans'
+      && await (await import('./services/owner-growth.js')).running(prisma, 'CONTEXTUAL_OFFERS')
+      && await (await import('./services/owner-growth.js')).eligibleOwner(prisma, ctx.workspaceId, ctx.userId).catch(() => false);
+    const prefix = placement === 'recover' ? 'RECOVERY_' : pricing ? 'PLAN_COMPARISON_' : 'UPGRADE_OFFER_';
+    if (origin === 'home' && typeof impression === 'string' && /^[a-f0-9-]{36}$/.test(impression)) {
+      await prisma.conversionEvent.create({ data: { id: ['home', ctx.workspaceId, impression, event].join(':'),
+        workspaceId: ctx.workspaceId, eventName: prefix + event, metadataJson: JSON.stringify({ ...details, impression }) } })
+        .catch(error => { if (error?.code !== 'P2002') request.log.warn('Offer measurement unavailable'); });
+    } else await trackConversion(prefix + event, ctx.workspaceId, details);
     return { success: true };
   });
 

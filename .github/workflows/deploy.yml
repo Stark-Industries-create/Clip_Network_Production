@@ -1,6 +1,6 @@
 name: Deploy
 
-# Ships main to the production VPS after CI passes on it, or on demand from the Actions tab.
+# Manual only. Verify CI on main before dispatching from the Actions tab.
 # Needs these repository secrets (Settings > Secrets and variables > Actions):
 #   VPS_HOST         server IP or hostname
 #   VPS_SSH_KEY      private key of a deploy key pair whose public key is in the server's authorized_keys
@@ -12,10 +12,6 @@ name: Deploy
 # Until the secrets exist the workflow reports that deployment is not configured and succeeds.
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -28,7 +24,7 @@ concurrency:
 jobs:
   deploy:
     name: Deploy to production
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     # Add required reviewers to this environment (Settings > Environments) to approve each deploy.
@@ -38,7 +34,7 @@ jobs:
       VPS_USER: ${{ vars.VPS_USER }}
       APP_DIR: ${{ vars.APP_DIR || '/opt/clip-network' }}
       APP_URL: ${{ vars.APP_URL }}
-      DEPLOY_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      DEPLOY_SHA: ${{ github.sha }}
     steps:
       - name: Check deployment settings
         id: config

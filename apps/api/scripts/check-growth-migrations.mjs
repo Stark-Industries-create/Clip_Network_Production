@@ -42,6 +42,9 @@ try {
   await db.exec(`DELETE FROM "Workspace" WHERE id = 'w'`);
   assert.deepEqual(await rows('SELECT * FROM "AutomationTrial"'), []);
   console.log('Verified', paths.length, 'migrations, legacy delivery state, worker samples and trial constraints.');
+  const benchmark = readFileSync(new URL('./growth-benchmark.sql', import.meta.url), 'utf8');
+  await db.exec(benchmark.replaceAll(":'activation'", "'2026-12-30 12:18:17.137148'"));
+  console.log('Read-only growth benchmark SQL passed.');
 } finally {
   await db.close();
 }

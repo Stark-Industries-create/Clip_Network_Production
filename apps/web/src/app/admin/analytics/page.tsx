@@ -1,5 +1,9 @@
 'use client';
 
+import { Button } from '@/components/ui/button';
+import { useConfirm } from '@/components/ui/dialog';
+import { useAuth } from '@/components/providers/AuthProvider';
+import { apiRequest } from '@/lib/saas-types';
 import React, { Suspense, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
@@ -265,6 +269,7 @@ function Analytics() {
                     <DataBoundary state={report} loading={<AnalyticsLoading />}>
                       {r => view === 'growth' ? (
                         <>
+                        <PilotControls />
                         {r.baseline && <Section title="Acquisition and activation" description="Last 30 UTC days. Visits count page loads. Signups use the first recorded page.">
                           <p className="text-sm">{r.baseline.medianMinutes === null ? 'No completed clips yet' : `Median time to first clip: ${r.baseline.medianMinutes} min`}.
                             {' '}{r.baseline.monitored} of {r.baseline.mature} eligible workspaces enabled monitoring within seven days.
@@ -336,6 +341,46 @@ function Analytics() {
 interface ViewProps { data: AnalyticsData; kpis: Kpis; period: string }
 
 /** Who arrives, and how far they get. */
+const pilotLabels = { FREE_RECOVERY: 'Resume unfinished recordings and review ready clips',
+  CONTEXTUAL_OFFERS: 'Show upgrade offers after a usage limit' };
+type Pilot = { name: keyof typeof pilotLabels; approved: boolean; percent: number; paused: boolean };
+
+function PilotControls() {
+  const path = '/api/v1/admin/console/pilots';
+  const state = useAdminData<Pilot[]>(path);
+  const { token, notify } = useAuth();
+  const { confirm, dialog } = useConfirm();
+  const [pending, setPending] = useState<string | null>(null);
+  async function toggle(row: Pilot) {
+    const action = row.paused ? 'Resume' : 'Pause';
+    if (!await confirm({ title: action + ' this experiment?', description: pilotLabels[row.name] +
+      ' for ' + row.percent + '% of eligible Free owners. This takes effect on the next request.', confirmLabel: action })) return;
+    setPending(row.name);
+    try {
+      const result = await apiRequest(path, { method: 'POST', token, body: { name: row.name, paused: !row.paused } });
+      if (!result.ok) throw new Error();
+      notify(row.paused ? 'Experiment resumed.' : 'Experiment paused.', 'success');
+    } catch { notify('Could not confirm the change. Check the current status.', 'error'); }
+    finally { await state.reload(); setPending(null); }
+  }
+  return <Section title="Free account experiments" description="Server settings determine which experiments can run. These controls leave billing and clip limits unchanged.">
+    {dialog}
+    <DataBoundary state={state} loading={<LoadingPanel />}>{rows => <>
+      {rows.map(row => <div key={row.name} className="flex flex-wrap items-center justify-between gap-3 py-2">
+        <div className="text-sm">{pilotLabels[row.name]}
+          <p className="text-xs text-muted-foreground">{row.approved
+            ? (row.paused ? 'Paused' : 'Running') + ' · ' + row.percent + '% of eligible Free owners'
+            : 'Off in server settings'}</p>
+        </div>
+        <Button size="sm" variant="outline" disabled={!row.approved || !!pending || state.refreshing}
+          pending={pending === row.name} onClick={() => void toggle(row)}>
+          {!row.approved ? 'Disabled' : row.paused ? 'Resume' : 'Pause'}
+        </Button>
+      </div>)}
+    </>}</DataBoundary>
+  </Section>;
+}
+
 function GrowthView({ data, kpis, period }: ViewProps) {
   const { totals, series } = data;
   const noPeople = allZero(series, ['signups', 'activeUsers']);
