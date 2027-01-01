@@ -65,6 +65,20 @@ describe('owner growth isolation', () => {
     db.conversionEvent.findMany.mockResolvedValue([{metadataJson:'{"sourceVideoId":"source"}'}]);
     expect(await ownerAction(client,'w','u',now)).toBeNull();
   });
+  it('restricts recovery to the stable five percent cohort with contextual offers off', async () => {
+    const { client,now } = fixture();
+    vi.stubEnv('GROWTH_PILOT_PERCENT','5');
+    vi.stubEnv('GROWTH_FREE_RECOVERY','true');
+    vi.stubEnv('GROWTH_CONTEXTUAL_OFFERS','false');
+    const owners = Array.from({ length:10000 },(_,i) => 'fixture-' + i);
+    const sample = owners.filter(inPilot);
+    expect(sample.length).toBeGreaterThan(400);
+    expect(sample.length).toBeLessThan(600);
+    expect(sample).toEqual(owners.filter(inPilot));
+    expect((await ownerAction(client,'w',sample[0]!,now))?.kind).toBe('recover');
+    expect(await ownerAction(client,'w',owners.find(id=>!inPilot(id))!,now)).toBeNull();
+    expect(await contextualLimit(client,'w',sample[0]!,now)).toBeNull();
+  });
   it('requires recent engagement and caps the pilot at twenty slots', async () => {
     const {db,client} = fixture();
     expect(await canPilotTrial(client,'w','u')).toBe(false);

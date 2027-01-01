@@ -68,6 +68,11 @@ try {
     await request('clips/' + fixture.id + '/events', { kind: 'DOWNLOADED' });
   }
   await db.workspace.update({ where: { id: workspaceId }, data: { hdClipsUsed: 3 } });
+  const downloaded = () => request('clips/' + fixture.id + '/events', { kind:'DOWNLOADED', lastHd:true });
+  assert.equal((await downloaded()).lastHdOffer, undefined);
+  await db.clipJob.update({ where: { id:fixture.id }, data: { hdAt:new Date() } });
+  const invitations = await Promise.all([downloaded(),downloaded()]);
+  assert.equal(invitations.filter(r=>r.lastHdOffer).length,pilot ? 1 : 0);
   const offer = () => request('billing/offer');
   assert.equal((await offer()).kind, 'trial');
   await request(trialPath, start);

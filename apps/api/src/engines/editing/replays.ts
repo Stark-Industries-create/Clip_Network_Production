@@ -918,6 +918,12 @@ export function registerReplayRoutes(app: FastifyInstance, prisma: PrismaClient,
       if (seen) return { success: true, data: { recorded: false } };
     }
     await trackConversion(eventName, ctx.workspaceId, { clipId: clip.id, sourceVideoId: clip.sourceVideoId, userId: ctx.userId });
+    if (kind === 'DOWNLOADED' && ctx.workspaceRole === 'OWNER' && ctx.authMethod === 'SESSION' &&
+        (request.body as { lastHd?: unknown }).lastHd === true && process.env['GROWTH_CONTEXTUAL_OFFERS'] === 'true') {
+      const offer = await import('../../services/owner-growth.js')
+        .then(m => m.lastHdOffer(prisma, ctx.workspaceId, ctx.userId, clip.id)).catch(() => false);
+      if (offer) return { success: true, data: { recorded: true, lastHdOffer: true } };
+    }
     return { success: true, data: { recorded: true } };
   });
 

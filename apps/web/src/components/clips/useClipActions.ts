@@ -2,6 +2,8 @@
 
 import { useCallback, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useAuth } from '@/components/providers/AuthProvider';
+import { openPlans } from '@/lib/plan-picker';
+import { SAAS_PLANS } from '@clip-network/shared/client';
 import { approvalToast } from '@/lib/approval-toast';
 import { dropMediaUrl, getMediaUrl } from '@/lib/media-url-cache';
 import { askDownloadQuality, type HdStanding } from './DownloadQuality';
@@ -31,7 +33,10 @@ export interface ClipListBinding {
  * library, a recording's clips and the replay page call `onChanged` to reload.
  */
 export function useClipActions(onChanged?: () => Promise<void> | void, list?: ClipListBinding) {
-  const { token, notify, permissions, refreshSession } = useAuth();
+  const { token, notify, permissions, refreshSession, workspace, workspaceRole } = useAuth();
+  const owner = workspaceRole === 'OWNER' && workspace?.planTier === 'FREE' && !workspace.limitsRestricted ? workspace.id : null;
+  const activeOwner = useRef(owner);
+  activeOwner.current = owner;
   // Busy work is tracked per clip (keys such as `dl:<id>`), so one slow download never blocks the other tiles.
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyRef = useRef(new Set<string>());
@@ -85,6 +90,7 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
       return res.ok ? res.json.data ?? null : null;
     };
     let url: string | null = null;
+    let lastHd = false;
     try {
       const file = await link();
       url = file?.signedUrl ?? null;
@@ -98,6 +104,7 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
             return false;
           }
           // The kept playback link is the standard file; the next play asks again and gets the HD one.
+          lastHd = !!owner && file.hd.left === 1;
           dropMediaUrl(clip.id);
           void refreshSession();
         }
@@ -113,15 +120,28 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
       if (!options?.quiet) notify('Could not download this clip. Try again.', 'error');
       return false;
     }
-    recordClipEvent(token, clip.id, 'DOWNLOADED');
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.rel = 'noopener';
     document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
+    try { anchor.click(); } finally { anchor.remove(); }
+    // A signed attachment is handed to the browser. It cannot tell us when the disk write finishes.
+    void recordClipEvent(token, clip.id, 'DOWNLOADED', lastHd).then(show => {
+      if (!show || !owner || activeOwner.current !== owner || document.hidden) return;
+      const track = (event: 'SHOWN' | 'CLICKED') => void apiRequest('/api/v1/billing/offer-event', {
+        method: 'POST', token, body: { event, origin: 'download', placement: 'hd' },
+      }).catch(() => {});
+      notify(`Your HD download started. Free HD clips reset next month. Starter removes watermarks for $${SAAS_PLANS.STARTER.priceMonthlyUsd}/month.`, 'info', {
+        label: 'Compare plans', onClick: () => {
+          if (activeOwner.current !== owner) return;
+          track('CLICKED');
+          openPlans({ plan: 'STARTER' });
+        },
+      });
+      track('SHOWN');
+    }).catch(() => {});
     return true;
-  }, [token, notify, refreshSession, startBusy, endBusy]);
+  }, [token, notify, refreshSession, startBusy, endBusy, owner]);
 
   const play = useCallback(async (clip: Pick<ClipListItem, 'id'>) => {
     const key = `play:${clip.id}`;

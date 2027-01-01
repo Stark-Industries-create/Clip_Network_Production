@@ -1,9 +1,10 @@
 import { apiRequest } from '@/lib/saas-types';
 
 /** Records that a clip was played or saved, for activation. Never blocks or reports failure: it is only counted. */
-export function recordClipEvent(token: string | null, clipId: string, kind: 'PLAYED' | 'DOWNLOADED') {
-  if (!token) return;
-  void apiRequest(`/api/v1/clips/${encodeURIComponent(clipId)}/events`, { method: 'POST', token, body: { kind } }).catch(() => undefined);
+export function recordClipEvent(token: string | null, clipId: string, kind: 'PLAYED' | 'DOWNLOADED', lastHd = false) {
+  if (!token) return Promise.resolve(false);
+  return apiRequest<{ lastHdOffer?: boolean }>(`/api/v1/clips/${encodeURIComponent(clipId)}/events`, { method: 'POST', token, body: { kind, ...(lastHd ? { lastHd } : {}) } })
+    .then(res => res.ok && res.json.data?.lastHdOffer === true).catch(() => false);
 }
 
 const warmed = new Set<string>();

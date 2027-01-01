@@ -107,6 +107,22 @@ export async function ownerAction(db: PrismaClient, workspaceId: string, userId:
     interval: annual ? 'year' : 'month' };
 }
 
+// One invitation per owner per UTC month. The download itself must never depend on this.
+export async function lastHdOffer(db: PrismaClient, workspaceId: string, userId: string, clipId: string, now = new Date()) {
+  if (!await running(db, 'CONTEXTUAL_OFFERS') || !await eligibleOwner(db, workspaceId, userId)) return false;
+  const since = new Date(+now - 7 * day);
+  if (!await db.clipJob.findFirst({ where: { id: clipId, workspaceId, archivedAt: null,
+    executionStatus: 'COMPLETED', hdAt: { gte: new Date(+now - 5 * 60_000), lte: now } }, select: { id: true } })) return false;
+  if (await db.conversionEvent.findFirst({ where: { workspaceId, createdAt: { gte: since },
+    eventName: { in: ['UPGRADE_OFFER_DISMISSED','UPGRADE_OFFER_SHOWN','CHECKOUT_STARTED'] } } })) return false;
+  if (await db.automationTrial.findFirst({ where: { workspaceId, stoppedAt: null, expiresAt: { gt: now } } })) return false;
+  const { hdStanding } = await import('./hd-clips.js');
+  if ((await hdStanding(db, workspaceId, now)).left !== 0) return false;
+  const claim = await db.conversionEvent.createMany({ data: [{ id: 'last-hd-' + userId + '-' + now.toISOString().slice(0,7),
+    workspaceId, eventName: 'DOWNLOAD_PROMPT_RESERVED' }] }).catch(() => null);
+  return claim?.count === 1;
+}
+
 export async function canPilotTrial(db: PrismaClient, workspaceId: string, userId: string) {
   if (!await eligibleOwner(db, workspaceId, userId) || await db.automationTrial.count() >= 20) return false;
   if (await db.conversionEvent.findUnique({ where: { id: 'trial-v1-' + userId } })) return false;

@@ -942,6 +942,28 @@ export async function missingFromSection(path: string, needSec: number) {
 /** Sound may end this much before the clip (a recording's last moments) and is then held as silence. */
 const SILENT_END_SEC = 2;
 
+// A second fetch can still end a fraction early at the recording boundary.
+// Keep the original timestamps and audio. Never put held frames in the shared cache.
+export async function holdShortTail(directory: string, untilSec: number, missing: { pictureSec: number; soundSec: number }) {
+  if (!(missing.pictureSec > 0 && missing.pictureSec <= 0.75 && missing.soundSec <= 0.75 &&
+      untilSec >= 3 && untilSec <= 180)) return false;
+  const output = join(directory, 'section.tail.mp4');
+  try {
+    await promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'source.mp4',
+      '-map', '0:v:0', '-map', '0:a:0', '-vf', 'tpad=stop_mode=clone:stop_duration=0.8',
+      '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-crf', '17',
+      ...(missing.soundSec ? ['-af', 'apad=pad_dur=0.8', '-c:a', 'aac'] : ['-c:a', 'copy']),
+      '-t', untilSec.toFixed(3), output], { cwd: directory, timeout: cpuStepMs(120_000), maxBuffer: 256 * 1024 });
+    const ends = await streamEnds(output);
+    if (!ends.pictureSec || !ends.soundSec || Math.min(ends.pictureSec, ends.soundSec) < untilSec - 0.1) return false;
+    await rename(output, join(directory, 'source.mp4'));
+    return true;
+  } catch (error) {
+    warnOnce('Short section tail', error);
+    return false;
+  }
+}
+
 /** Extends the sound of `source.mp4` with silence up to `untilSec`, so it covers the picture. */
 export async function holdSound(directory: string, untilSec: number) {
   await promisify(execFile)('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', 'source.mp4', '-map', '0:v:0', '-map', '0:a:0',
@@ -983,7 +1005,10 @@ async function fetchSection(storage: S3StorageConfig, url: string, fromSec: numb
     await clearSection(directory);
     startSec = await downloadSection(url, fromSec, toSec, directory, live);
     missing = await missingFromSection(source, needSec - startSec);
-    if (missing.pictureSec) return { startSec, cached: false, missingSec: missing.pictureSec };
+    if (missing.pictureSec) {
+      const held = !live && await holdShortTail(directory, needSec - startSec, missing);
+      return { startSec, cached: false, missingSec: held ? 0 : missing.pictureSec };
+    }
     if (missing.soundSec > SILENT_END_SEC) {
       throw new SectionSoundError(missing.soundSec >= needSec - startSec ? 'none' : 'short',
         `The sound of the downloaded section ends ${missing.soundSec.toFixed(1)} s before the clip does`);

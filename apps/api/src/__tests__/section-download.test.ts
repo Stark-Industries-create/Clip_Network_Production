@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { downloadFailureMessage, isTemporaryDownloadFailure, SectionSoundError } from '../engines/editing/render-failures.js';
-import { downloadPublishedSection, holdSound, missingFromSection, SECTION_DOWNLOAD_TIMEOUT_MS, sectionInputArgs } from '../engines/editing/render-clip.js';
+import { downloadPublishedSection, holdShortTail, holdSound, missingFromSection, SECTION_DOWNLOAD_TIMEOUT_MS, sectionInputArgs } from '../engines/editing/render-clip.js';
 
 const run = promisify(execFile);
 
@@ -35,6 +35,19 @@ describe('Reading a remote section', () => {
       await rm(directory, { recursive: true, force: true });
     }
   }, 20_000);
+
+  it('repairs a half-second short recording without masking larger gaps', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'section-tail-'));
+    try {
+      const file = join(directory, 'source.mp4');
+      await run('ffmpeg', ['-y','-v','error','-f','lavfi','-i','testsrc2=s=320x180:r=30:d=26.5',
+        '-f','lavfi','-i','sine=d=26.5','-c:v','libx264','-preset','ultrafast','-c:a','aac',file]);
+      expect(await holdShortTail(directory,28,await missingFromSection(file,28))).toBe(false);
+      expect(await holdShortTail(directory,27,{pictureSec:0.5,soundSec:27})).toBe(false);
+      expect(await holdShortTail(directory,27,await missingFromSection(file,27))).toBe(true);
+      expect(await missingFromSection(file,27)).toEqual({ pictureSec:0, soundSec:0 });
+    } finally { await rm(directory,{recursive:true,force:true}); }
+  },20000);
 
   it('notices a section whose sound ends before its picture, and holds a short end as silence', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'section-sound-'));
