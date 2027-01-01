@@ -2,9 +2,17 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BUILT_IN_EDITING_STYLES } from '@clip-network/shared';
-import { DEFAULT_PILLS, creatorDefaultsFromPills, groupStyles, pillsForStyle, pillsFromRunStyle, runStyleFromPills, styleTabs } from './run-style';
+import { savedStyleKey, DEFAULT_PILLS, creatorDefaultsFromPills, groupStyles, pillsForStyle, pillsFromRunStyle, runStyleFromPills, styleTabs } from './run-style';
 
 describe('run style pills', () => {
+  it('isolates saved form state by Free owner and workspace and clears the key on upgrade', () => {
+    const key = savedStyleKey('u','w','OWNER','FREE');
+    expect(key).toBe('cn.runStyle.u.w');
+    expect(savedStyleKey('u','other','OWNER','FREE')).not.toBe(key);
+    expect(savedStyleKey('other','w','OWNER','FREE')).not.toBe(key);
+    expect(savedStyleKey('u','w','ADMIN','FREE')).toBeNull();
+    expect(savedStyleKey('u','w','OWNER','STARTER')).toBeNull();
+  });
   it('carries a full style only when selected', () => {
     expect(runStyleFromPills(DEFAULT_PILLS, 'builtin:studio-context').editingStyleId).toBe('builtin:studio-context');
     expect(runStyleFromPills(DEFAULT_PILLS)).not.toHaveProperty('editingStyleId');

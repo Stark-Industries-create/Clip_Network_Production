@@ -46,6 +46,29 @@ try {
   const pilots = 'admin/console/pilots';
   const pause = { name: 'FREE_RECOVERY', paused: true };
   await request(pilots, pause, 403);
+  const reportPath = 'admin/console/activation';
+  await request(reportPath, undefined, 403);
+  const stalled = await db.channelVideo.create({ data: {
+    workspaceId, creatorId, externalVideoId: id, videoUrl: 'https://fixture.test/' + id, title: 'Unavailable source',
+    requestedAt: new Date(), detectionStatus: 'SKIPPED', automationFailures: 5,
+    automationError: 'We could not finish checking this recording.',
+  } });
+  const recovery = await request('billing/offer?recoveryOnly=1');
+  if (pilot) {
+    assert.equal(recovery.href, '/sources?upload=1');
+    assert.equal(recovery.subject, stalled.id);
+    const { activationReport } = await import('../dist/services/activation.js');
+    const blockers = async () => (await activationReport(db)).blockers;
+    assert.deepEqual(await blockers(), {unknown: 1});
+    await db.channelVideo.update({ where: {id: stalled.id}, data: {automationError: 'We could not read the recording audio.'} });
+    assert.deepEqual(await blockers(), {audio: 1});
+    await db.channelVideo.update({ where: {id: stalled.id}, data: {detectionStatus: 'DETECTED', nextAutomationAttemptAt: new Date(Date.now() + 600000)} });
+    assert.deepEqual(await blockers(), {'retry scheduled': 1});
+    assert.equal((await request('billing/offer?recoveryOnly=1')).label, 'See progress');
+  } else assert.equal(recovery, null);
+  await db.channelVideo.delete({ where: { id: stalled.id } });
+  await request('billing/offer-event', { event: 'SHOWN', origin: 'picker', placement: 'plans' });
+  assert.equal(await db.conversionEvent.count({ where: { workspaceId, eventName: 'PLAN_COMPARISON_SHOWN' } }), 1);
   const fixture = await db.clipJob.create({ data: { workspaceId, creatorId, outputMp4Path: 'fixture.hd.mp4', sourceUrl: 'https://fixture.test/' + id, title: 'Local clip',
     startSec: 0, endSec: 30, durationSec: 30, transcript: '', layout: 'AUTO', captionStyle: '', assScript: '',
     compliancePassed: true, complianceScore: 100, complianceReportJson: '{}', executionStatus: 'COMPLETED',
@@ -56,6 +79,7 @@ try {
   if (pilot) {
     const card = await request('billing/offer');
     assert.equal(card.kind, 'recover');
+    assert.deepEqual(card.clip, { id: fixture.id, title: 'Local clip' });
     assert.equal(card.href, '/clips/' + fixture.id);
     const impression = randomUUID();
     const event = { event: 'SHOWN', placement: 'recover', origin: 'home', impression, subject: card.subject };
@@ -73,6 +97,18 @@ try {
   await db.clipJob.update({ where: { id:fixture.id }, data: { hdAt:new Date() } });
   const invitations = await Promise.all([downloaded(),downloaded()]);
   assert.equal(invitations.filter(r=>r.lastHdOffer).length,pilot ? 1 : 0);
+  const individual = () => request('clips/' + fixture.id + '/events', { kind:'DOWNLOADED', individual:true });
+  assert.equal((await individual()).repeatOffer, undefined);
+  await db.conversionEvent.create({ data: { workspaceId, eventName: 'CLIP_DOWNLOADED',
+    metadataJson: JSON.stringify({ userId: account.user.id, clipId: 'earlier-clip' }) } });
+  // An HD invitation and a repeat invitation share one monthly slot.
+  assert.equal((await individual()).repeatOffer, undefined);
+  if (pilot) {
+    await db.conversionEvent.updateMany({ where: { workspaceId, eventName:'DOWNLOAD_PROMPT_RESERVED' },
+      data: { id: 'prior-month-' + id } });
+  }
+  const repeatAttempts = await Promise.all([individual(), individual()]);
+  assert.equal(repeatAttempts.filter(r => r.repeatOffer).length, pilot ? 1 : 0);
   const offer = () => request('billing/offer');
   assert.equal((await offer()).kind, 'trial');
   await request(trialPath, start);
@@ -82,6 +118,12 @@ try {
   assert.equal((await offer()).kind, 'trial-ended');
   await request('billing/offer-event', { event: 'CLICKED', placement: 'trial-ended' });
   await request(trialPath, { action: 'stop' });
+  // Contextual HD prompts wait six hours after observing exhaustion. Legacy mode retains its own clock.
+  if (pilot) {
+    assert.equal(await offer(), null);
+    const observed = await db.conversionEvent.findFirstOrThrow({ where: { workspaceId, eventName: 'ALLOWANCE_OBSERVED' } });
+    await db.conversionEvent.update({ where: { id: observed.id }, data: { createdAt: new Date(Date.now() - 7 * 3600000) } });
+  }
   assert.equal((await offer()).kind, 'hd');
   if (pilot) {
     const impression = randomUUID();
@@ -101,6 +143,15 @@ try {
   await request(pilots, { name: 'STARTER_PREVIEW', paused: false }, 400);
   await request(pilots, { name: 'NEW_FREE_HD', paused: false }, 400);
   assert.equal((await request(pilots)).length, 2);
+  const activation = await request(reportPath);
+  assert.equal(activation.groups.length, pilot ? 1 : 0);
+  if (pilot) {
+    assert.deepEqual(activation.blockers, {});
+    assert.equal(activation.groups[0].assigned, 1);
+    assert.equal(activation.groups[0].plans, 1);
+    assert.equal(activation.groups[0].downloaded, 1);
+    assert.equal(activation.groups[0].repeat, 1);
+  }
   await request(pilots, pause, pilot ? 200 : 409);
   if (pilot) {
     assert.equal((await request(pilots))[0].paused, true);
@@ -123,7 +174,11 @@ try {
   await request(hook, payment, 401, 'invalid');
   const upgraded = await request(hook, payment, 200, computeWebhookSignature(JSON.stringify(payment)));
   assert.equal(upgraded.workspace.planTier, 'STARTER');
+  assert.equal((await individual()).repeatOffer, undefined);
+  assert.equal((await downloaded()).lastHdOffer, undefined);
   assert.equal(await offer(), null);
+  assert.equal(await request('billing/offer?recoveryOnly=1'), null);
+  assert.equal(await db.conversionEvent.count({ where: { workspaceId, eventName: 'FREE_DASHBOARD_COHORT' } }), pilot ? 1 : 0);
   const after = await request(preview);
   const remaining = after.rows.find(row => row.key === 'hd');
   assert.equal(remaining.offer + remaining.holdout, hd.offer + hd.holdout - 1);

@@ -56,7 +56,7 @@ export function ClipMedia({ clip, actions, className, showPlay = false, showDura
       onMouseLeave={stopPreview}
     >
       {playing ? (
-        <VideoPlayer src={actions.playing!.url} autoPlay playsInline className="h-full w-full bg-black" />
+        <VideoPlayer src={actions.playing!.url} onPlay={() => actions.played(clip.id)} autoPlay playsInline className="h-full w-full bg-black" />
       ) : (
         <button
           type="button"

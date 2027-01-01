@@ -12,7 +12,6 @@ import { useAuth } from '@/components/providers/AuthProvider';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
 import { startCheckout } from '@/lib/checkout';
-import { onClipWatched } from '@/lib/first-clip-offer';
 import { onPlanLimit } from '@/lib/plan-limit';
 import { onOpenPlans, plansLink, type PickerRequest } from '@/lib/plan-picker';
 import { apiRequest } from '@/lib/saas-types';
@@ -26,7 +25,7 @@ interface Subscription { yearlyAvailable?: Partial<Record<PaidPlan, boolean>>; c
 
 /**
  * The plans over the page someone is on, mounted once by the app shell. Every link to the plans opens it (plansLink), and
- * so does anything the plan refuses (lib/plan-limit.ts) and the first clip watched to the end (lib/first-clip-offer.ts).
+ * so does anything the plan refuses (lib/plan-limit.ts). Finishing a preview never interrupts playback.
  * A plan's button goes straight to its checkout. Closing it leaves the page as it was.
  */
 export function PlanPicker() {
@@ -50,7 +49,6 @@ export function PlanPicker() {
     const stops = [
       onOpenPlans(show),
       onPlanLimit((message) => { if (hasNext.current) show({ reason: message }); else setRefused(message); }),
-      onClipWatched(() => { if (hasNext.current) show({ title: 'Want more clips like this?' }); }),
     ];
     // Capture: the link's own onClick still runs (it may keep a video or close a dialog), and next/link stays on the page.
     const click = (event: MouseEvent) => {

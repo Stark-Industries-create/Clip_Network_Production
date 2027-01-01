@@ -30,6 +30,7 @@ import {
   type ExplorationLevel, type RecentClip,
   weightedScore, type CaptionStyleId, type ClipLengths, type ScoreDimension, type ScoreWeights,
 } from '@clip-network/shared';
+import { freeAnalysisMessage } from '../../services/recording-recovery.js';
 import { ensureCurrentBillingPeriod, lapsedClipCeiling, refundClipQuota, reserveClipQuota } from '../../billing-period.js';
 import { isCreatorPlatformUrl } from '../../integrations/source-connector.js';
 import { validatePostForPlatform } from '../../integrations/publishing.js';
@@ -866,6 +867,7 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
   });
   if (!claimed.count) return false;
   const current = { id: source.id, clipJobId: null, detectionStatus: 'DETECTED', analysisStartedAt: claimedAt };
+  let freeRequest = false;
   const priorFailures = source.automationFailures ?? 0;
   if (priorFailures >= analysisMaxFailures() && source.analysisStartedAt) {
     // Every normal ending clears analysisStartedAt, so one still set here means the last attempt never finished: it
@@ -954,6 +956,8 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
     let refinedOnly = false;
     if (!manifest && analyzer && (uploaded || isCreatorPlatformUrl(creator.platform, source.videoUrl))) {
       const workspace = await ensureCurrentBillingPeriod(prisma, workspaceId);
+      freeRequest = !!source.requestedAt && !source.firstClipReadyAt && !trial && workspace?.planTier === 'FREE'
+        && workspace.subscriptionStatus === 'ACTIVE' && !workspace.billingSubscriptionId && !workspace.billingCustomerId;
       const plan = planFor(workspace);
       const remainingSec = trial ? trialSeconds - trial.secondsUsed : plan.monthlyAnalysisHours * 3600 - (workspace?.analysisSecondsUsed ?? 0);
       // Held recordings resume by themselves once an upgrade or the monthly reset makes room (pipeline.ts). Moments-first
@@ -1435,7 +1439,8 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
       await release({ detectionStatus: 'SKIPPED', nextAutomationAttemptAt: null, automationError: error.message });
       return true;
     }
-    const message = describeAnalysisError(error);
+    const fallback = describeAnalysisError(error);
+    const message = freeRequest ? freeAnalysisMessage(error, fallback) : fallback;
     const detail = error instanceof Error ? error.message : String(error);
     // Retries wait longer each time (10, 20, 40, 80 minutes) and stop after ANALYSIS_MAX_FAILURES in a row, so a
     // recording that can never be analysed does not take a worker every 10 minutes forever.

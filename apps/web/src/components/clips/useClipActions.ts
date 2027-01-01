@@ -126,12 +126,13 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
     document.body.appendChild(anchor);
     try { anchor.click(); } finally { anchor.remove(); }
     // A signed attachment is handed to the browser. It cannot tell us when the disk write finishes.
-    void recordClipEvent(token, clip.id, 'DOWNLOADED', lastHd).then(show => {
+    void recordClipEvent(token, clip.id, 'DOWNLOADED', lastHd, !!owner && !options?.quiet).then(show => {
       if (!show || !owner || activeOwner.current !== owner || document.hidden) return;
       const track = (event: 'SHOWN' | 'CLICKED') => void apiRequest('/api/v1/billing/offer-event', {
-        method: 'POST', token, body: { event, origin: 'download', placement: 'hd' },
+        method: 'POST', token, body: { event, origin: 'download', placement: lastHd ? 'hd' : 'repeat' },
       }).catch(() => {});
-      notify(`Your HD download started. Free HD clips reset next month. Starter removes watermarks for $${SAAS_PLANS.STARTER.priceMonthlyUsd}/month.`, 'info', {
+      notify(lastHd ? `Your HD download started. Free HD clips reset next month. Starter removes watermarks for $${SAAS_PLANS.STARTER.priceMonthlyUsd}/month.`
+        : `Download started. Starter includes ${SAAS_PLANS.STARTER.monthlyClipLimit} clips a month and automatic clipping for $${SAAS_PLANS.STARTER.priceMonthlyUsd}/month.`, 'info', {
         label: 'Compare plans', onClick: () => {
           if (activeOwner.current !== owner) return;
           track('CLICKED');
@@ -142,6 +143,10 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
     }).catch(() => {});
     return true;
   }, [token, notify, refreshSession, startBusy, endBusy, owner]);
+
+  const played = useCallback((id: string) => {
+    if (owner && activeOwner.current === owner) void recordClipEvent(token, id, 'PLAYED');
+  }, [token, owner]);
 
   const play = useCallback(async (clip: Pick<ClipListItem, 'id'>) => {
     const key = `play:${clip.id}`;
@@ -331,7 +336,7 @@ export function useClipActions(onChanged?: () => Promise<void> | void, list?: Cl
   const mergeFresh = useCallback((fresh: ClipListItem[], current: ClipListItem[]) => mergePending(fresh, current, pendingIds.current), []);
 
   return {
-    busy, busyIds, playing, canReview, mediaUrl, download, play, stop, approve, refresh, refreshOne, afterChange,
+    busy, busyIds, playing, played, canReview, mediaUrl, download, play, stop, approve, refresh, refreshOne, afterChange,
     rate, ratingOf, archive, remove, canDelete, mergeFresh, pendingIds, askingWhy, explain, skipWhy,
   };
 }

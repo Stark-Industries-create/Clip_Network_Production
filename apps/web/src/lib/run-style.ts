@@ -3,6 +3,11 @@
  * replay, or as the defaults of a newly added channel).
  */
 
+export function savedStyleKey(userId?: string, workspaceId?: string, role?: string, tier?: string) {
+  return role === 'OWNER' && tier === 'FREE' && userId && workspaceId
+    ? 'cn.runStyle.' + userId + '.' + workspaceId : null;
+}
+
 export type StylePills = { wordPop: boolean; facecamSplit: boolean; autoSfx: boolean };
 
 export const DEFAULT_PILLS: StylePills = { wordPop: true, facecamSplit: true, autoSfx: true };

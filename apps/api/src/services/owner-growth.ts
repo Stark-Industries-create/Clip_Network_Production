@@ -1,3 +1,5 @@
+import { problemCode, recordingProblem, recoveryAdvice } from './recording-recovery.js';
+export { recordingProblem } from './recording-recovery.js';
 import { createHash } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { growthCandidate } from './growth-campaigns.js';
@@ -27,7 +29,10 @@ export function inPilot(owner: string) {
 }
 
 export async function eligibleOwner(db: Pick<PrismaClient, 'workspace' | 'conversionEvent'>, workspaceId: string, userId: string) {
-  if (!inPilot(userId)) return false;
+  return inPilot(userId) && cleanOwner(db, workspaceId, userId);
+}
+
+export async function cleanOwner(db: Pick<PrismaClient, 'workspace' | 'conversionEvent'>, workspaceId: string, userId: string) {
   if (enabled('NEW_FREE_HD') && await db.conversionEvent.findUnique({ where: { id: 'hd-v1-' + workspaceId } })) return false;
   const clean = { planTier: 'FREE', subscriptionStatus: 'ACTIVE', deletionScheduledAt: null,
     billingSubscriptionId: null, billingEventAt: null, billingCustomerId: null, invoices: { none: {} },
@@ -56,35 +61,59 @@ export async function ownerAction(db: PrismaClient, workspaceId: string, userId:
   if (!await eligibleOwner(db, workspaceId, userId)) return null;
   const clips = await db.clipJob.findMany({ where: { workspaceId, executionStatus: 'COMPLETED', archivedAt: null,
     outputMp4Path: { not: null } }, orderBy: { completedAt: 'desc' }, take: 12,
-    select: { id: true, sourceVideoId: true, completedAt: true } });
+    select: { id: true, title: true, sourceVideoId: true, completedAt: true, highlight: { select: { totalScore: true } } } });
   const dismissed = async (subject: string) => db.conversionEvent.findFirst({
     where: { workspaceId, eventName: 'RECOVERY_DISMISSED', createdAt: { gte: new Date(+now - 7 * day) },
       metadataJson: { contains: JSON.stringify({subject}).slice(1,-1) } }, select: { id: true },
   });
   if (!clips.length && recover) {
     const v = await db.channelVideo.findFirst({ where: { workspaceId, requestedAt: { not: null } },
-      orderBy: { requestedAt: 'desc' }, select: { id: true, detectionStatus: true, planHold: true, automationFailures: true } });
+      orderBy: { requestedAt: 'desc' }, select: { id: true, detectionStatus: true, planHold: true, automationFailures: true, automationError: true, nextAutomationAttemptAt: true } });
     if (!v) return null; // The existing paste/upload hero owns the empty state.
     if (await dismissed(v.id)) return null;
+    if (!v.planHold && v.detectionStatus === 'SKIPPED') {
+      const problem = recordingProblem(v.automationError);
+      return { kind: 'recover', subject: v.id, headline: problem, ...recoveryAdvice(problemCode(v.automationError ?? '')) };
+    }
+    if (!v.planHold && v.nextAutomationAttemptAt && v.automationFailures)
+      return { kind: 'recover', subject: v.id, headline: 'Your recording is queued for another attempt',
+        label: 'See progress', href: '/sources', message: 'Keep this recording. You do not need to submit it again.' };
     return { kind: 'recover', subject: v.id, ...recovery(v.detectionStatus, v.planHold, v.automationFailures),
       href: v.detectionStatus === 'MOMENTS_READY' ? '/clips/new/video/' + v.id : '/sources',
-      message: 'Open your existing recording before starting another upload.' };
+      message: v.planHold === 'RECORDING_LENGTH' ? 'Choose a shorter section or upload a shorter recording.'
+        : v.planHold ? 'Check the remaining clips and analysis time for this month before starting another run.'
+        : v.detectionStatus === 'MOMENTS_READY' ? 'Review the highest ranked moment and choose one to turn into a clip.'
+        : 'Open your existing recording before starting another upload.' };
   }
   const events = await db.conversionEvent.findMany({ where: { workspaceId,
     eventName: { in: ['CLIP_DOWNLOADED','CLIP_PREVIEW_PLAYED'] } }, orderBy: { createdAt: 'desc' }, take: 250 });
   const seen = new Set<string>();
+  const downloaded = new Set<string>();
   for (const e of events) {
     try {
       const data = JSON.parse(e.metadataJson);
       if (data.clipId) seen.add(data.clipId);
+      if (data.clipId && e.eventName === 'CLIP_DOWNLOADED') downloaded.add(data.clipId);
       if (data.sourceVideoId) seen.add(data.sourceVideoId);
     } catch { continue; }
   }
-  const clip = clips.find(c => c.completedAt && +c.completedAt >= +now - 14 * day &&
+  const ranked = [...clips].sort((a,b) => (b.highlight?.totalScore ?? 0) - (a.highlight?.totalScore ?? 0));
+  const clip = ranked.find(c => c.completedAt && +c.completedAt >= +now - 14 * day &&
     !seen.has(c.id) && !seen.has(c.sourceVideoId ?? ''));
   if (clip && recover && !await dismissed(clip.sourceVideoId ?? clip.id))
     return { kind: 'recover', subject: clip.sourceVideoId ?? clip.id, headline: 'Your clip is ready to review',
-    message: 'Check the captions and framing before you export.', label: 'Watch clip', href: '/clips/' + clip.id };
+    clip: { id: clip.id, title: clip.title }, next: ranked.find(c => clip.sourceVideoId && c.id !== clip.id && c.sourceVideoId === clip.sourceVideoId && !seen.has(c.id))?.id,
+    message: 'Check the captions and framing before you export.', label: 'Open clip', href: '/clips/' + clip.id };
+  if (recover && !clip && events.some(e => e.eventName === 'CLIP_PREVIEW_PLAYED' || e.eventName === 'CLIP_DOWNLOADED')) {
+    const resume = ranked.find(c => c.completedAt && +c.completedAt >= +now - 14 * day && !downloaded.has(c.id));
+    if (resume && !await dismissed(resume.sourceVideoId ?? resume.id)) {
+      return { kind: 'recover', subject: resume.sourceVideoId ?? resume.id, headline: downloaded.size ? 'Another clip to review' : 'Continue your preview',
+        clip: { id: resume.id, title: resume.title },
+        next: ranked.find(c => resume.sourceVideoId && c.id !== resume.id && c.sourceVideoId === resume.sourceVideoId && !downloaded.has(c.id))?.id,
+        label: 'Open clip', href: '/clips/' + resume.id,
+        message: 'Play the clip or open it to adjust the edit.' };
+    }
+  }
   if (!enabled('STARTER_PREVIEW') || creemEnvironment() !== 'test' || process.env['NODE_ENV'] === 'production') return null;
   if (await db.conversionEvent.findUnique({ where: { id: 'starter-preview-v1-' + userId } })) return null;
   if (await db.conversionEvent.findFirst({ where: { workspaceId, eventName: 'UPGRADE_OFFER_DISMISSED',
@@ -108,16 +137,29 @@ export async function ownerAction(db: PrismaClient, workspaceId: string, userId:
 }
 
 // One invitation per owner per UTC month. The download itself must never depend on this.
-export async function lastHdOffer(db: PrismaClient, workspaceId: string, userId: string, clipId: string, now = new Date()) {
+export async function lastHdOffer(db: PrismaClient, workspaceId: string, userId: string, clipId: string, now = new Date(), repeat = false) {
   if (!await running(db, 'CONTEXTUAL_OFFERS') || !await eligibleOwner(db, workspaceId, userId)) return false;
   const since = new Date(+now - 7 * day);
   if (!await db.clipJob.findFirst({ where: { id: clipId, workspaceId, archivedAt: null,
-    executionStatus: 'COMPLETED', hdAt: { gte: new Date(+now - 5 * 60_000), lte: now } }, select: { id: true } })) return false;
+    executionStatus: 'COMPLETED', ...(repeat ? {} : { hdAt: { gte: new Date(+now - 5 * 60_000), lte: now } }) }, select: { id: true } })) return false;
   if (await db.conversionEvent.findFirst({ where: { workspaceId, createdAt: { gte: since },
     eventName: { in: ['UPGRADE_OFFER_DISMISSED','UPGRADE_OFFER_SHOWN','CHECKOUT_STARTED'] } } })) return false;
   if (await db.automationTrial.findFirst({ where: { workspaceId, stoppedAt: null, expiresAt: { gt: now } } })) return false;
-  const { hdStanding } = await import('./hd-clips.js');
-  if ((await hdStanding(db, workspaceId, now)).left !== 0) return false;
+  if (repeat) {
+    const events = await db.conversionEvent.findMany({ where: { workspaceId, eventName: 'CLIP_DOWNLOADED',
+      createdAt: { gte: new Date(+now - 30 * day) } }, orderBy: { createdAt: 'desc' }, take: 100, select: { metadataJson: true } });
+    const previous = new Set<string>();
+    for (const event of events) {
+      try {
+        const data = JSON.parse(event.metadataJson);
+        if (data.userId === userId && typeof data.clipId === 'string') previous.add(data.clipId);
+      } catch { continue; }
+    }
+    if (!previous.has(clipId) || previous.size < 2) return false;
+  } else {
+    const { hdStanding } = await import('./hd-clips.js');
+    if ((await hdStanding(db, workspaceId, now)).left !== 0) return false;
+  }
   const claim = await db.conversionEvent.createMany({ data: [{ id: 'last-hd-' + userId + '-' + now.toISOString().slice(0,7),
     workspaceId, eventName: 'DOWNLOAD_PROMPT_RESERVED' }] }).catch(() => null);
   return claim?.count === 1;

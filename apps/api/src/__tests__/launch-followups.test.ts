@@ -46,6 +46,30 @@ describe('Analysis retries and stage times (database)', () => {
     rmSync(DB_PATH, { force: true });
   });
 
+  it.each(['FREE','STARTER'])('preserves retry and allowance behavior for a %s first recording', async planTier => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = await prisma.workspace.create({ data: { name: 'diagnostics', slug: 'diagnostics-' + planTier,
+      planTier, clipMode: 'MOMENTS', monthlyClipLimit: 10 } });
+    const creator = await prisma.creatorAccount.create({ data: { workspaceId: workspace.id, handle: 'test' + planTier,
+      displayName: 'Local', platform: 'TWITCH', channelUrl: 'https://www.twitch.tv/test' + planTier } });
+    const source = await prisma.channelVideo.create({ data: { workspaceId: workspace.id, creatorId: creator.id,
+      requestedAt: new Date(), externalVideoId: '123456', title: 'Local', durationSec: 60,
+      videoUrl: 'https://www.twitch.tv/videos/123456' } });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 404 }));
+    const analyzer = vi.fn(async () => { throw new Error('Audio download produced no file: private-token'); });
+    await analyzeSource(prisma, source.id, storage, analyzer);
+    expect(analyzer).toHaveBeenCalledOnce();
+    const result = await prisma.channelVideo.findUniqueOrThrow({ where: { id: source.id } });
+    expect(result.automationError).toBe(planTier === 'FREE'
+      ? "We could not read the recording audio. We'll try again automatically."
+      : "We could not finish checking this recording. We'll try again automatically.");
+    expect(result.automationFailures).toBe(1);
+    expect(result.nextAutomationAttemptAt).not.toBeNull();
+    const after = await prisma.workspace.findUniqueOrThrow({ where: { id: workspace.id } });
+    expect(after.analysisSecondsUsed).toBe(workspace.analysisSecondsUsed);
+    expect(after.clipsUsedThisPeriod).toBe(workspace.clipsUsedThisPeriod);
+  });
+
   it('waits longer after each failed analysis and stops after the cap, until someone asks again', async () => {
     process.env['ANALYSIS_MAX_FAILURES'] = '3';
     vi.spyOn(console, 'error').mockImplementation(() => undefined);

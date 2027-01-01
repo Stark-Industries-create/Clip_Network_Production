@@ -204,8 +204,9 @@ export default function DashboardPage() {
           // Recordings to pick have their own row of pictures below, so the list leaves them out.
           <YourTurn rows={rows.filter((row) => row.key !== 'pick')} />
         )}
+        {loaded && <WorkspaceOffer key={completed} recoveryOnly={completed === 0} />}
         {canMake && (
-          <HeroPasteBar quiet={!loaded || rows.length > 0} compact={!untouchedWorkspace} onAdded={() => void load()}
+          <HeroPasteBar key={workspace?.id + ':' + workspace?.planTier} quiet={!loaded || rows.length > 0} compact={!untouchedWorkspace} onAdded={() => void load()}
             onTrySample={untouchedWorkspace && demoCount > 0 ? showSamples : undefined} />
         )}
         {untouchedWorkspace && <DemoProjects onLoaded={setDemoCount} />}
@@ -213,7 +214,6 @@ export default function DashboardPage() {
           <SetupChecklist clipsReady={completed} approved={approved} toPick={untouched(recordings).length > 0} making={(summary?.inProgress ?? 0) > 0} />
         )}
         <PipelineList />
-        {loaded && completed > 0 && <WorkspaceOffer />}
         <GoingOutList rows={queue} busy={cancelling} canCancel={canSchedule} onCancel={(row) => void cancelPosts(row)} />
         <LatestClipsWall clips={latest} />
         <RecordingsToPick recordings={recordings} />

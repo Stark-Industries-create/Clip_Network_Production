@@ -11,7 +11,7 @@ import { upgradeHref } from '@/lib/upgrade';
 import { readReplay, useReadAhead } from '@/lib/replay-preview';
 import { CHANNEL_RIGHTS_NOTE, isFileLink } from '@/lib/upload-recording';
 import { StyleLine, StylePicker } from '@/components/styles/StylePicker';
-import { DEFAULT_PILLS, creatorDefaultsFromPills, pillsForStyle, runStyleFromPills, type StylePills } from '@/lib/run-style';
+import { savedStyleKey, DEFAULT_PILLS, creatorDefaultsFromPills, pillsForStyle, runStyleFromPills, type StylePills } from '@/lib/run-style';
 import type { EditingStyle } from '@/lib/editing-style';
 import { cn } from '@/lib/utils';
 import { parseChannelLink, type ParsedLink } from '@/lib/channel-link';
@@ -41,13 +41,22 @@ const CHIP = 'inline-flex h-9 items-center gap-1.5 rounded-md border px-3 text-x
  * `onTrySample` is optional: when the page has sample projects to show, it adds a "Try a sample project"
  * trigger that hands control back to the page (the dashboard scrolls to its demo row).
  */
-export function HeroPasteBar({ onAdded, onTrySample, quiet = false, compact = false }: {
+type HeroProps = {
   onAdded?: () => void; onTrySample?: () => void;
   /** Outline the submit button: the page has a more urgent lime action (Home with clips waiting for review). */
   quiet?: boolean;
   /** One line for the style instead of the row of examples: the workspace already has its own videos and clips to show. */
   compact?: boolean;
-}) {
+};
+
+export function HeroPasteBar(props: HeroProps) {
+  const { workspace, workspaceRole, user } = useAuth();
+  const preference = savedStyleKey(user?.id, workspace?.id, workspaceRole ?? undefined, workspace?.planTier);
+  // Both entry points must discard restored and unsaved options when leaving a Free owner context.
+  return <PasteForm key={preference ?? 'default'} {...props} preference={preference} />;
+}
+
+function PasteForm({ onAdded, onTrySample, quiet = false, compact = false, preference }: HeroProps & { preference: string | null }) {
   const { token, notify, workspace, user } = useAuth();
   const router = useRouter();
   const [link, setLink] = useState('');
@@ -68,6 +77,33 @@ export function HeroPasteBar({ onAdded, onTrySample, quiet = false, compact = fa
   const [pills, setPills] = useState<StylePills>(DEFAULT_PILLS);
   // A look nobody touched is not sent, so a channel already in the workspace keeps its own.
   const [touched, setTouched] = useState(false);
+  const [remembered, setRemembered] = useState(false);
+  useEffect(() => {
+    setRemembered(false);
+    if (!preference) return;
+    try {
+      const raw = localStorage.getItem(preference);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (Object.keys(DEFAULT_PILLS).every(key => typeof saved?.[key] === 'boolean')) {
+        setPills({ wordPop: saved.wordPop, autoSfx: saved.autoSfx, facecamSplit: saved.facecamSplit });
+        setTouched(true);
+        setRemembered(true);
+      }
+    } catch { /* Private browsing can disable storage. */ }
+  }, [preference]);
+  function rememberStyle() {
+    if (!preference) return;
+    try {
+      if (remembered) {
+        localStorage.removeItem(preference);
+        setPills({ ...DEFAULT_PILLS });
+        setTouched(false);
+      }
+      else localStorage.setItem(preference, JSON.stringify(pills));
+      setRemembered(!remembered);
+    } catch { notify('Your browser could not save these settings.', 'error'); }
+  }
   const [adding, setAdding] = useState(false);
   const [opening, startOpening] = useTransition();
   const busy = adding || opening;
@@ -166,10 +202,12 @@ export function HeroPasteBar({ onAdded, onTrySample, quiet = false, compact = fa
 
   function toggle(key: keyof StylePills) {
     setTouched(true);
+    setRemembered(false);
     setPills((p) => ({ ...p, [key]: !p[key] }));
   }
 
   function pickStyle(id: string, style?: EditingStyle) {
+    setRemembered(false);
     setStyleId(id);
     setPills((p) => (style ? pillsForStyle(p, style) : { ...DEFAULT_PILLS }));
   }
@@ -261,7 +299,15 @@ export function HeroPasteBar({ onAdded, onTrySample, quiet = false, compact = fa
         </p>
 
         </div>
-        {compact ? <StyleLine value={styleId} onChange={pickStyle} className="mt-3" /> : (
+        {compact ? <>
+          <StyleLine value={styleId} onChange={pickStyle} className="mt-3" />
+          {preference && !styleId && <details className="mt-2">
+            <summary className="cursor-pointer text-sm text-muted-foreground">Caption, framing and sound options</summary>
+            <div role="group" aria-label="Look details" className="flex flex-wrap gap-2 py-2">
+              {STYLE_PILLS.map(renderPill)}
+            </div>
+          </details>}
+        </> : (
         <div className="mx-auto mt-6 max-w-3xl">
           <StylePicker value={styleId} onChange={pickStyle} />
           <details className="group mt-2">
@@ -275,6 +321,11 @@ export function HeroPasteBar({ onAdded, onTrySample, quiet = false, compact = fa
             </div>
           </details>
         </div>)}
+      {preference && !styleId && (touched || remembered) && (
+        <Button variant="ghost" size="sm" type="button" onClick={rememberStyle}>
+          {remembered ? 'Forget saved options on this device' : 'Save these options on this device'}
+        </Button>
+      )}
       {added && <div ref={setup} className="scroll-mt-20"><CreatorSetupPanel key={added.id} creator={added} onDone={() => { setAdded(null); onAdded?.(); }} /></div>}
     </section>
   );

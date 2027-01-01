@@ -1273,6 +1273,17 @@ export function buildServer(prisma: PrismaClient, options: {
     if (!ctx) return;
     const none = { success: true, data: null };
     const { ownerAction, enabled, canPilotTrial, contextualLimit } = await import('./services/owner-growth.js');
+    const recoveryOnly = (request.query as { recoveryOnly?: string }).recoveryOnly === '1';
+    if (ctx.workspaceRole === 'OWNER' && ctx.authMethod === 'SESSION' &&
+        (enabled('FREE_RECOVERY') || enabled('CONTEXTUAL_OFFERS'))) {
+      const { enroll } = await import('./services/activation.js');
+      await enroll(prisma, ctx.workspaceId, ctx.userId).catch(() => undefined);
+    }
+    if (recoveryOnly) {
+      if (!enabled('FREE_RECOVERY') || ctx.workspaceRole !== 'OWNER' || ctx.authMethod !== 'SESSION') return none;
+      const action = await ownerAction(prisma, ctx.workspaceId, ctx.userId).catch(() => null);
+      return action?.kind === 'recover' ? { success: true, data: action } : none;
+    }
     const pilot = enabled('FREE_RECOVERY') || enabled('STARTER_PREVIEW');
     if (!pilot && !trialsEnabled() && process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
     const recent = await prisma.conversionEvent.findMany({
@@ -1317,10 +1328,19 @@ export function buildServer(prisma: PrismaClient, options: {
       if (action && (action.kind === 'recover' || !suppressed)) return { success: true, data: action };
     }
     if (suppressed || process.env['GROWTH_BEHAVIORAL_OFFERS'] !== 'true') return none;
+    // A dashboard hint must never become the first thing a new creator experiences.
+    if (!await prisma.conversionEvent.findFirst({ where: { workspaceId: ctx.workspaceId,
+      eventName: 'CLIP_DOWNLOADED' }, select: { id: true } })) return none;
     const context = await contextualLimit(prisma, ctx.workspaceId, ctx.userId).catch(() => null);
     if (context) return { success: true, data: { ...context, feedback: true } };
     const kind = await growthCandidate(prisma, ctx.workspaceId, ctx.userId, new Date());
     if (!kind || kind === 'unwatched') return none;
+    if (enabled('CONTEXTUAL_OFFERS') && kind !== 'channel') return none;
+    if (kind === 'channel') {
+      const { repeatChannel } = await import('./services/activation.js');
+      if (!await repeatChannel(prisma, ctx.workspaceId, ctx.userId).catch(() => false)) return none;
+      return { success: true, data: { kind, ...growthCopy.channel, feedback: true } };
+    }
     return { success: true, data: { kind, ...growthCopy[kind] } };
   });
 
@@ -1351,7 +1371,7 @@ export function buildServer(prisma: PrismaClient, options: {
     if (!ctx) return;
     const { event, placement } = (request.body ?? {}) as { event?: string; placement?: string };
     if (!event || !['SHOWN', 'CLICKED', 'DISMISSED', 'OPEN_FAILED'].includes(event) ||
-        !placement || !['limit', 'watch', 'plans', 'hd', 'channel', 'analysis', 'trial', 'trial-ended', 'recover', 'starter-preview'].includes(placement)) {
+        !placement || !['limit', 'watch', 'plans', 'hd', 'repeat', 'channel', 'analysis', 'trial', 'trial-ended', 'recover', 'starter-preview'].includes(placement)) {
       return reply.status(400).send({ success: false, error: 'Unknown offer event.' });
     }
     const { elapsedMs, origin } = request.body as { elapsedMs?: number; origin?: string };
@@ -1361,9 +1381,8 @@ export function buildServer(prisma: PrismaClient, options: {
       ...(typeof elapsedMs === 'number' && Number.isSafeInteger(elapsedMs) && elapsedMs >= 0 && elapsedMs <= 86400000 ? { elapsedMs } : {}),
       ...(origin && ['picker', 'home', 'download', 'recording'].includes(origin) ? { origin } : {}) };
     // A manually opened price comparison is not an unsolicited offer.
-    const pricing = process.env['GROWTH_CONTEXTUAL_OFFERS'] === 'true' && origin === 'picker' && placement === 'plans'
-      && await (await import('./services/owner-growth.js')).running(prisma, 'CONTEXTUAL_OFFERS')
-      && await (await import('./services/owner-growth.js')).eligibleOwner(prisma, ctx.workspaceId, ctx.userId).catch(() => false);
+    const pricing = origin === 'picker' && placement === 'plans' &&
+      !!await prisma.workspace.findFirst({ where: { id: ctx.workspaceId, planTier: 'FREE' }, select: { id: true } });
     const prefix = placement === 'recover' ? 'RECOVERY_' : pricing ? 'PLAN_COMPARISON_' : 'UPGRADE_OFFER_';
     if (origin === 'home' && typeof impression === 'string' && /^[a-f0-9-]{36}$/.test(impression)) {
       await prisma.conversionEvent.create({ data: { id: ['home', ctx.workspaceId, impression, event].join(':'),

@@ -270,6 +270,7 @@ function Analytics() {
                       {r => view === 'growth' ? (
                         <>
                         <PilotControls />
+                        <ActivationResults />
                         {r.baseline && <Section title="Acquisition and activation" description="Last 30 UTC days. Visits count page loads. Signups use the first recorded page.">
                           <p className="text-sm">{r.baseline.medianMinutes === null ? 'No completed clips yet' : `Median time to first clip: ${r.baseline.medianMinutes} min`}.
                             {' '}{r.baseline.monitored} of {r.baseline.mature} eligible workspaces enabled monitoring within seven days.
@@ -344,6 +345,30 @@ interface ViewProps { data: AnalyticsData; kpis: Kpis; period: string }
 const pilotLabels = { FREE_RECOVERY: 'Resume unfinished recordings and review ready clips',
   CONTEXTUAL_OFFERS: 'Show upgrade offers after a usage limit' };
 type Pilot = { name: keyof typeof pilotLabels; approved: boolean; percent: number; paused: boolean };
+
+function ActivationResults() {
+  const report = useAdminData<{ truncated: boolean; blockers: Record<string, number>; feedback: Record<string, number>; groups: Array<{ group: string; assigned: number; shown: number;
+    clicked: number; dismissed: number; played: number; downloaded: number; repeat: number; returned: number;
+    mature: number; plans: number; checkout: number; activated: number; refunded: number; activePaid: number }> }>('/api/v1/admin/console/activation');
+  return <Section title="Free owner outcomes" description="First dashboard visits in the last 30 days per experiment setting. Compare pilot and control within each setting. Owners can appear in different settings.">
+    <DataBoundary state={report} loading={<LoadingPanel />}>{r => <>
+      {!r.groups.length && <p className="text-sm text-muted-foreground">No eligible dashboard visits recorded yet.</p>}
+      {r.truncated && <p>Showing the latest 5,000 assignments.</p>}
+      {!!Object.keys(r.blockers).length && <p className="text-sm">
+        Free workspaces still waiting for their first clip · {Object.entries(r.blockers).sort((a,b) => b[1] - a[1])
+          .map(([reason,count]) => reason + ' ' + count).join(' · ')}
+      </p>}
+      {!!r.groups.length && <p className="text-sm text-muted-foreground">Optional responses in these workspaces over 30 days · Price {r.feedback.price} · Quality {r.feedback.quality} · Occasional use {r.feedback.occasional} · Missing feature {r.feedback.features} · Timing {r.feedback.later}</p>}
+      {r.groups.map(g => <div key={g.group} className="space-y-1 text-sm">
+        <h3 className="font-medium">{g.group} · {g.assigned} owners</h3>
+        <p>Prompt shown {g.shown} · Clicked {g.clicked} · Dismissed {g.dismissed} · Plans opened {g.plans}</p>
+        <p>Previewed {g.played} · Download started {g.downloaded} · Multiple clips downloaded {g.repeat}</p>
+        <p>Returned on days 2–7 {g.returned} of {g.mature} observed for a week</p>
+        <p>Checkout {g.checkout} · Activated {g.activated} · Still subscribed {g.activePaid} · Refunded {g.refunded}</p>
+      </div>)}
+    </>}</DataBoundary>
+  </Section>;
+}
 
 function PilotControls() {
   const path = '/api/v1/admin/console/pilots';

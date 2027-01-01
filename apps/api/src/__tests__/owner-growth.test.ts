@@ -65,6 +65,18 @@ describe('owner growth isolation', () => {
     db.conversionEvent.findMany.mockResolvedValue([{metadataJson:'{"sourceVideoId":"source"}'}]);
     expect(await ownerAction(client,'w','u',now)).toBeNull();
   });
+  it('ranks recent clips by highlight score and offers another moment from that recording', async () => {
+    const { db, client, now } = fixture();
+    vi.stubEnv('GROWTH_FREE_RECOVERY','true');
+    const clips = [20, 94, 80].map(totalScore => ({ id: String(totalScore), title: 'Clip', sourceVideoId: 's',
+      completedAt: now, highlight: { totalScore } }));
+    db.clipJob.findMany.mockResolvedValue(clips);
+    expect(await ownerAction(client, 'w','u',now)).toMatchObject({ clip: { id: '94' }, next: '80' });
+    db.conversionEvent.findMany.mockResolvedValue([{ eventName: 'CLIP_DOWNLOADED', metadataJson: '{"sourceVideoId":"s","clipId":"94"}' }]);
+    expect(await ownerAction(client, 'w','u',now)).toMatchObject({ clip: { id: '80' } });
+    db.conversionEvent.findFirst.mockResolvedValue({id: 'dismissed'});
+    expect(await ownerAction(client, 'w','u',now)).toBeNull();
+  });
   it('restricts recovery to the stable five percent cohort with contextual offers off', async () => {
     const { client,now } = fixture();
     vi.stubEnv('GROWTH_PILOT_PERCENT','5');

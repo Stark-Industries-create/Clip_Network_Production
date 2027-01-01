@@ -539,6 +539,12 @@ export function registerAdminConsoleRoutes(app: FastifyInstance, prisma: PrismaC
 
   // -----------------------------------------------------------------------------------------------------------
   // Analytics: daily series and breakdowns for revenue and usage.
+  app.get('/api/v1/admin/console/activation', async (request, reply) => {
+    if (!await requireSuperAdmin(prisma, request, reply)) return;
+    const { activationReport } = await import('./services/activation.js');
+    return { success: true, data: await activationReport(prisma) };
+  });
+
   app.get('/api/v1/admin/console/pilots', async (request, reply) => {
     if (!await requireSuperAdmin(prisma, request, reply)) return;
     const { controls, approved, pauseKey } = await import('./services/owner-growth.js');
