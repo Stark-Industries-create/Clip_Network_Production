@@ -1439,8 +1439,20 @@ export async function analyzeSource(prisma: PrismaClient, sourceId: string, stor
       await release({ detectionStatus: 'SKIPPED', nextAutomationAttemptAt: null, automationError: error.message });
       return true;
     }
+    // Give transient corruption one retry. Repeated decoder errors on the same Kick VOD
+    // should lead to an original upload instead of hours of identical downloads.
+    const badAudio = 'We could not read the recording audio. Kick returned invalid AAC audio.';
+    const stderr = (error as { stderr?: unknown } | null)?.stderr;
+    const invalidAac = freeRequest && source.creator.platform === 'KICK' && typeof stderr === 'string' &&
+      /\[aac @ /i.test(stderr) && /Error while decoding stream .*Invalid data found/i.test(stderr);
+    if (invalidAac && priorFailures > 0 && source.automationError?.startsWith(badAudio)) {
+      await release({ detectionStatus: 'SKIPPED', nextAutomationAttemptAt: null, automationFailures: priorFailures + 1,
+        automationError: badAudio + ' Upload the original recording with a working audio track.' });
+      return true;
+    }
     const fallback = describeAnalysisError(error);
-    const message = freeRequest ? freeAnalysisMessage(error, fallback) : fallback;
+    const message = invalidAac ? badAudio + " We'll try again automatically."
+      : freeRequest ? freeAnalysisMessage(error, fallback) : fallback;
     const detail = error instanceof Error ? error.message : String(error);
     // Retries wait longer each time (10, 20, 40, 80 minutes) and stop after ANALYSIS_MAX_FAILURES in a row, so a
     // recording that can never be analysed does not take a worker every 10 minutes forever.

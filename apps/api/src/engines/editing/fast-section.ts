@@ -394,6 +394,25 @@ export async function downloadHlsMedia(playlistUrl: string, path: string,
   options: FetchOptions & { connections?: number; maxBytes?: number } = {}) {
   if (!isHlsMediaUrl(playlistUrl)) throw new Error('Not an HLS media URL');
   const segments = parseHlsPlaylist((await fetchWhole(playlistUrl, options)).toString('utf8'));
+  return writeHlsAudio(playlistUrl, segments, path, options);
+}
+
+// A one-hour request on a day-long recording must not fill the worker's temporary volume.
+// Preserve the segment boundary so the decoder only seeks within the downloaded window.
+export async function downloadHlsAudioWindow(playlistUrl: string, path: string,
+  window: { startSec: number; endSec: number }, options: FetchOptions & { connections?: number } = {}) {
+  if (!isHlsMediaUrl(playlistUrl)) throw new Error('Not an HLS media URL');
+  const playlist = parseHlsPlaylist((await fetchWhole(playlistUrl, options)).toString('utf8'));
+  const span = pickHlsSegments(playlist, window.startSec, window.endSec);
+  const last = span?.segments.at(-1);
+  if (!span || !last || span.startSec > window.startSec || last.startSec + last.durationSec + 0.001 < window.endSec)
+    throw new Error('Incomplete or discontinuous HLS audio window');
+  await writeHlsAudio(playlistUrl, span.segments, path, options);
+  return span.startSec;
+}
+
+async function writeHlsAudio(playlistUrl: string, segments: HlsSegment[], path: string,
+  options: FetchOptions & { connections?: number; maxBytes?: number }) {
   const urls = segments.map((segment) => new URL(segment.uri, playlistUrl).href);
   const init = initUrl(segments, playlistUrl);
   if (!urls.every(isHlsMediaUrl) || (init && !isHlsMediaUrl(init))) throw new Error('Segment is not on the media CDN');
@@ -409,7 +428,7 @@ export async function downloadHlsMedia(playlistUrl: string, path: string,
       for (const body of bodies) {
         written += body.length;
         if (written > maxBytes) throw new Error('Recording audio is too large');
-        await file.write(body);
+        await file.writeFile(body);
       }
     }
   } finally {

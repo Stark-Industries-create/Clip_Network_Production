@@ -105,6 +105,13 @@ export async function downloadAudioRanges(source: AudioSource, path: string,
 }
 
 /** yt-dlp arguments for the fallback download: the same small format, fragments fetched in parallel (HLS, DASH). */
-export function fallbackAudioArgs() {
-  return ['--no-progress', '-N', String(audioConnections()), '-f', ANALYSIS_AUDIO_FORMAT];
+// Kick often has only combined renditions. Speech analysis does not need the 1080p picture.
+export function audioProbeArgs(platform: string) {
+  return platform === 'KICK' ? ['-f', 'ba/w', ...AUDIO_SOURCE_PRINTS.slice(2)] : AUDIO_SOURCE_PRINTS;
+}
+
+export function fallbackAudioArgs(platform = '', segment?: { startSec: number; endSec: number } | null) {
+  const args = ['--no-progress', '-N', String(audioConnections()), '-f', platform === 'KICK' ? 'ba/w' : ANALYSIS_AUDIO_FORMAT];
+  if (platform === 'KICK' && segment) args.push('--download-sections', '*' + segment.startSec + '-' + segment.endSec);
+  return args;
 }

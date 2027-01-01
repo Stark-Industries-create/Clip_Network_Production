@@ -70,6 +70,31 @@ describe('Analysis retries and stage times (database)', () => {
     expect(after.clipsUsedThisPeriod).toBe(workspace.clipsUsedThisPeriod);
   });
 
+  it.each(['FREE','STARTER'])('handles repeated invalid Kick audio on %s without consuming quota', async planTier => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = await prisma.workspace.create({ data: { name: 'AAC', slug: 'aac-' + planTier, planTier, clipMode: 'MOMENTS' } });
+    const creator = await prisma.creatorAccount.create({ data: { workspaceId: workspace.id, handle: 'test' + planTier,
+      displayName: 'Local', platform: 'KICK', channelUrl: 'https://kick.com/test' } });
+    const source = await prisma.channelVideo.create({ data: { workspaceId: workspace.id, creatorId: creator.id,
+      requestedAt: new Date(), externalVideoId: '123456', title: 'Local', durationSec: 940,
+      videoUrl: 'https://kick.com/test/videos/1b2c3d4e-0000-1111-2222-333344445555' } });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status: 404 }));
+    const analyzer = vi.fn(async () => { throw Object.assign(new Error('ffmpeg exit 1'), {
+      stderr: '[aac @ 0x123] Reserved bit set.\nError while decoding stream #0:0: Invalid data found when processing input',
+    }); });
+    const where = { id: source.id };
+    await analyzeSource(prisma, source.id, storage, analyzer);
+    expect((await prisma.channelVideo.findUniqueOrThrow({ where })).nextAutomationAttemptAt).not.toBeNull();
+    await prisma.channelVideo.update({ where, data: { nextAutomationAttemptAt: null } });
+    await analyzeSource(prisma, source.id, storage, analyzer);
+    const result = await prisma.channelVideo.findUniqueOrThrow({ where });
+    expect(result.detectionStatus).toBe(planTier === 'FREE' ? 'SKIPPED' : 'DETECTED');
+    expect(result.nextAutomationAttemptAt === null).toBe(planTier === 'FREE');
+    expect(result.automationError).not.toContain('0x123');
+    if (planTier === 'FREE') expect(result.automationError).toContain('Upload the original');
+    expect((await prisma.workspace.findUniqueOrThrow({ where: { id: workspace.id } })).analysisSecondsUsed).toBe(0);
+  });
+
   it('waits longer after each failed analysis and stops after the cap, until someone asks again', async () => {
     process.env['ANALYSIS_MAX_FAILURES'] = '3';
     vi.spyOn(console, 'error').mockImplementation(() => undefined);

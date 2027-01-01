@@ -2,9 +2,10 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
+import { audioProbeArgs, fallbackAudioArgs, ANALYSIS_AUDIO_FORMAT } from '../engines/editing/fast-audio.js';
 import { describe, expect, it } from 'vitest';
 import {
-  downloadHlsMedia, downloadHlsSection, hlsAudioPlaylist, hlsCutArgs, isHlsMediaUrl, parseHlsPlaylist, pickHlsSegments, type HlsSegment,
+  downloadHlsAudioWindow, downloadHlsMedia, downloadHlsSection, hlsAudioPlaylist, hlsCutArgs, isHlsMediaUrl, parseHlsPlaylist, pickHlsSegments, type HlsSegment,
 } from '../engines/editing/fast-section.js';
 
 const PLAYLIST = [
@@ -118,6 +119,40 @@ describe('HLS sections (Twitch, Kick)', () => {
     expect(hlsAudioPlaylist(['139', 'https', 'm4a', '100', 'https://rr1.googlevideo.com/x'])).toBeNull();
     expect(hlsAudioPlaylist(['Audio_Only', 'm3u8_native', 'mp4', 'NA', 'https://evil.example/a.m3u8'])).toBeNull();
     expect(hlsAudioPlaylist(['null', '', '', '', ''])).toBeNull();
+  });
+
+  it('limits Kick probe and fallback bandwidth without applying the offset twice', () => {
+    const part = { startSec: 420, endSec: 960 };
+    expect(audioProbeArgs('KICK')[1]).toBe('ba/w');
+    expect(fallbackAudioArgs('KICK', part).slice(-3)).toEqual(['ba/w','--download-sections','*420-960']);
+    expect(fallbackAudioArgs('KICK')).not.toContain('--download-sections');
+    for (const platform of ['YOUTUBE','TWITCH']) {
+      expect(audioProbeArgs(platform)[1]).toBe(ANALYSIS_AUDIO_FORMAT);
+      expect(fallbackAudioArgs(platform, part)).toEqual(fallbackAudioArgs());
+    }
+  });
+
+  it('fetches only one selected hour of a day, preserving the offset and rejecting missing tails', async () => {
+    const url = 'https://d2nvs31859zcd8.cloudfront.net/vod/audio_only/index.m3u8';
+    const playlist = ['#EXTM3U', ...Array.from({ length: 8640 }, (_, i) => '#EXTINF:10,\n' + i + '.ts'), '#EXT-X-ENDLIST'].join('\n');
+    const fetched: string[] = [];
+    const fetchImpl = (async (input: string | URL) => {
+      if (String(input) === url) return new Response(playlist);
+      const name = String(input).split('/').pop()!;
+      fetched.push(name);
+      return new Response(name + ',');
+    }) as typeof fetch;
+    const dir = await mkdtemp(join(tmpdir(), 'audio-window-'));
+    try {
+      const path = join(dir, 'audio.ts');
+      expect(await downloadHlsAudioWindow(url, path, { startSec: 3605, endSec: 7205 }, { fetchImpl })).toBe(3600);
+      expect(fetched).toHaveLength(361);
+      expect(await readFile(path, 'utf8')).toBe(Array.from({ length: 361 }, (_, i) => (360 + i) + '.ts,').join(''));
+      await expect(downloadHlsAudioWindow(url, path, { startSec: 86390, endSec: 86410 }, { fetchImpl })).rejects.toThrow('Incomplete');
+      expect(fetched).toHaveLength(361);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('writes a whole stream in playlist order across batches', async () => {

@@ -15,8 +15,8 @@ import { detectSpokenLanguage, diarizeCues, readSilences, snapWordsToPauses, tra
 import { runPool } from '../../services/run-pool.js';
 import { extendForContext, shiftCue, spokenText, trimFillerEdges, withFlow } from './clip-context.js';
 import { readRecordingSignals } from './youtube-source.js';
-import { AUDIO_SOURCE_PRINTS, downloadAudioRanges, fallbackAudioArgs, parseAudioSource } from './fast-audio.js';
-import { downloadHlsMedia, hlsAudioPlaylist } from './fast-section.js';
+import { audioProbeArgs, downloadAudioRanges, fallbackAudioArgs, parseAudioSource } from './fast-audio.js';
+import { downloadHlsAudioWindow, downloadHlsMedia, hlsAudioPlaylist } from './fast-section.js';
 import { recordStages } from '../../services/stage-stats.js';
 import { bestPerStretch, captionFirstPassRefines, contiguousRuns, firstPassTopWindows, firstPassWindows, firstPassWorthIt, MAX_LOCAL_REFINES, refinedCacheName, refinesNeeded } from './first-pass.js';
 import { replaySlices, type ReplaySlice } from './viewer-interest.js';
@@ -715,7 +715,7 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       // it is the one place that says why a recording has no length.
       : await run(python, [...args.filter(arg => arg !== '--no-warnings'), '--skip-download', '--print', '%(duration)j', '--print', '%(live_status)j',
         // The same call picks the small audio format and prints its media URL (fast-audio.ts): no second extraction.
-        '--print', '%(heatmap)j', '--print', '%(language)j', ...AUDIO_SOURCE_PRINTS, request.videoUrl], { timeout: 60_000, maxBuffer: 1024 * 1024 });
+        '--print', '%(heatmap)j', '--print', '%(language)j', ...audioProbeArgs(request.platform), request.videoUrl], { timeout: 60_000, maxBuffer: 1024 * 1024 });
     const metaLines = String(meta.stdout).trim().split(/\r?\n/);
     const [durationJson, statusJson, heatmapJson, languageJson, ...audioLines] = metaLines;
     let originalLanguage: string | null = null;
@@ -905,7 +905,9 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
       const hlsAudio = ranged ? null : hlsAudioPlaylist(audioLines);
       if (hlsAudio) {
         try {
-          await downloadHlsMedia(hlsAudio, join(directory, 'audio.src.ts'), { signal });
+          const path = join(directory, 'audio.src.ts');
+          if (segment) fileStartSec = await downloadHlsAudioWindow(hlsAudio, path, segment, { signal });
+          else await downloadHlsMedia(hlsAudio, path, { signal });
           ranged = true;
         } catch (error) {
           if (signal.aborted) throw error;
@@ -914,10 +916,11 @@ export function createRecordingAnalyzer(options: AnalyzerOptions) {
         }
       }
       if (!ranged) {
-        const download = (accessArgs: string[]) => run(python, [...accessArgs, ...fallbackAudioArgs(), '-x',
+        const download = (accessArgs: string[]) => run(python, [...accessArgs, ...fallbackAudioArgs(request.platform, segment), '-x',
           '-o', 'audio.%(ext)s', request.videoUrl], { cwd: directory, timeout: audioDownloadTimeoutMs(recordingSec), maxBuffer: 1024 * 1024, signal });
         try {
           await download(args);
+          if (request.platform === 'KICK' && segment) fileStartSec = segment.startSec;
         } catch (error) {
           // YouTube refused this address (a 403 or a bot check): ask WARP for a new one and try once more in this run,
           // instead of failing the recording and waiting for the next automatic retry.
